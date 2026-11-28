@@ -456,7 +456,7 @@ fn sync_now(shared: State<Shared>) {
 #[tauri::command]
 fn open_folder(app: AppHandle, shared: State<Shared>, path: Option<String>) {
     let folder = shared.config.lock().unwrap().folder.clone().unwrap_or_else(|| default_folder(&app));
-    let _ = std::fs::create_dir_all(&folder);
+    // Not created here: an empty folder in place of a moved or unmounted one would look like every file deleted
     let target = match path {
         // Only folders inside the sync folder
         Some(p) if Path::new(&p).components().all(|c| matches!(c, Component::Normal(_))) => folder.join(p),
