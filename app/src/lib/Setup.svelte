@@ -37,7 +37,6 @@
   let starting = $state(false);
 
   async function login() {
-    if (starting) return;
     starting = true;
     error = '';
     try {

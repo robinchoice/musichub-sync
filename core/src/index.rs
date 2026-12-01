@@ -58,11 +58,11 @@ pub fn load(file: &Path, hub: &str, account: &str, root: &Path) -> io::Result<Ve
 }
 
 // Written next to the target and renamed over it, so a crash never leaves half an index
-pub fn save(file: &Path, hub: &str, account: &str, root: &Path, entries: &[IndexEntry]) -> io::Result<()> {
+pub fn save(file: &Path, hub: &str, account: &str, root: &Path, entries: Vec<IndexEntry>) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
     }
-    let stored = Stored { hub: hub.into(), account: account.into(), root: root.to_string_lossy().into_owned(), entries: entries.to_vec() };
+    let stored = Stored { hub: hub.into(), account: account.into(), root: root.to_string_lossy().into_owned(), entries };
     let tmp = file.with_extension("tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(&stored)?)?;
     fs::rename(tmp, file)

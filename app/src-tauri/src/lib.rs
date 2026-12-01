@@ -197,12 +197,11 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
     loop {
         // Read under one lock: a login changes session and account together, a round never pairs one account's folder with another's session
         let shared = app.state::<Shared>();
-        let (config, token) = {
+        let (config, token, server) = {
             let config = shared.config.lock().unwrap();
-            let token = token(&config.server());
-            (config.clone(), token)
+            let server = config.server();
+            (config.clone(), token(&server), server)
         };
-        let server = config.server();
         match (token, &config.folder) {
             (None, _) => {
                 // Logged out: nothing of the old session (token, the hub's last state) stays around

@@ -109,7 +109,7 @@ impl<H: Hub> Syncer<H> {
         run.report.skipped.extend(shadowed.iter().map(|p| (safe_name(&p.name), SkipReason::Collision)));
         // Written after every action: a crash mid-round must not leave an index that calls a renamed file deleted
         let origin = self.hub.origin();
-        let save = |entries: &[IndexEntry]| index::save(&self.index_file, &origin, &self.account, &self.root, &[entries, &kept].concat());
+        let save = |entries: &[IndexEntry]| index::save(&self.index_file, &origin, &self.account, &self.root, [entries, &kept].concat());
         let mut result = Ok(());
         for action in actions {
             if stop() {
