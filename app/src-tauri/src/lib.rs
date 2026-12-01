@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -116,7 +116,7 @@ impl From<&Progress> for TransferInfo {
 struct Shared {
     config: Mutex<Config>,
     status: Mutex<Status>,
-    kick: Mutex<Sender<()>>,
+    kick: Sender<()>,
     // A newer release, waiting for the user to install it
     update: Mutex<Option<Update>>,
 }
@@ -320,7 +320,7 @@ fn update_loop(app: AppHandle) {
 }
 
 fn kick(shared: &Shared) {
-    let _ = shared.kick.lock().unwrap().send(());
+    let _ = shared.kick.send(());
 }
 
 // Every setting changes here: under the lock, saved, and the running round ends for one with the new settings
@@ -533,7 +533,6 @@ fn toggle_popover(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let (kick_tx, kick_rx) = mpsc::channel();
-    let kicks = Arc::new(Mutex::new(Some(kick_rx)));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| toggle_popover(app)))
@@ -569,7 +568,7 @@ pub fn run() {
                 let _ = old.delete_credential();
             }
             let first_run = !config.ready || token(&config.server()).is_none();
-            app.manage(Shared { config: Mutex::new(config), status: Mutex::new(Status::default()), kick: Mutex::new(kick_tx), update: Mutex::new(None) });
+            app.manage(Shared { config: Mutex::new(config), status: Mutex::new(Status::default()), kick: kick_tx, update: Mutex::new(None) });
 
             // A template icon follows the menu bar's colours on macOS; elsewhere the light wave suits dark panels
             let icon = if cfg!(target_os = "macos") {
@@ -613,9 +612,8 @@ pub fn run() {
                 }
             }
 
-            let rx = kicks.lock().unwrap().take().expect("receiver");
             let updates = handle.clone();
-            thread::spawn(move || sync_loop(handle, rx));
+            thread::spawn(move || sync_loop(handle, kick_rx));
             thread::spawn(move || update_loop(updates));
             Ok(())
         })

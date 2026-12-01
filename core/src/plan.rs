@@ -14,7 +14,8 @@ use crate::remote;
 // A file has to sit still this long before it goes up; DAWs write bounces in stages
 pub const SETTLE_SECS: u64 = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Version,
     Stem,
@@ -30,7 +31,7 @@ pub struct DiskFile {
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IndexEntry {
     pub path: String,
     pub kind: Kind,

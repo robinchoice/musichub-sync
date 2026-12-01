@@ -3,7 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import tile from './tile.svg';
-  import { ago, agoSecs, size } from './format.js';
+  import { ago, size } from './format.js';
 
   let { info, onsettings } = $props();
 
@@ -81,7 +81,7 @@
     <span class="pill" style="background: var(--new)"></span>
     <div>
       <b>Alles synchron</b>
-      <div class="muted small">{synced.length} Projekt{synced.length === 1 ? '' : 'e'} · {size(bytes)}{status.lastSync ? ` · geprüft ${agoSecs(status.lastSync)}` : ''}</div>
+      <div class="muted small">{synced.length} Projekt{synced.length === 1 ? '' : 'e'} · {size(bytes)}{status.lastSync ? ` · geprüft ${ago(status.lastSync * 1000)}` : ''}</div>
     </div>
   {/if}
 </section>

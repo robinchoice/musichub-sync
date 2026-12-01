@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::plan::{IndexEntry, Kind};
+use crate::plan::IndexEntry;
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
@@ -20,17 +20,7 @@ struct Stored {
     #[serde(default)]
     account: String,
     root: String,
-    entries: Vec<StoredEntry>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct StoredEntry {
-    path: String,
-    kind: String,
-    remote_id: String,
-    size: u64,
-    modified: u64,
-    sha256: Option<String>,
+    entries: Vec<IndexEntry>,
 }
 
 // One index per hub and folder in `dir`: syncing another folder leaves this one's history and account in place
@@ -64,40 +54,15 @@ pub fn load(file: &Path, hub: &str, account: &str, root: &Path) -> io::Result<Ve
             format!("Dieser Ordner wird für {} abgeglichen, wähl für dieses Konto einen anderen", stored.account),
         ));
     }
-    Ok(stored
-        .entries
-        .into_iter()
-        .map(|s| IndexEntry {
-            path: s.path,
-            kind: if s.kind == "stem" { Kind::Stem } else { Kind::Version },
-            remote_id: s.remote_id,
-            size: s.size,
-            modified: s.modified,
-            sha256: s.sha256,
-        })
-        .collect())
+    Ok(stored.entries)
 }
 
 // Written next to the target and renamed over it, so a crash never leaves half an index
 pub fn save(file: &Path, hub: &str, account: &str, root: &Path, entries: &[IndexEntry]) -> io::Result<()> {
-    let entries: Vec<StoredEntry> = entries
-        .iter()
-        .map(|e| StoredEntry {
-            path: e.path.clone(),
-            kind: match e.kind {
-                Kind::Version => "version".into(),
-                Kind::Stem => "stem".into(),
-            },
-            remote_id: e.remote_id.clone(),
-            size: e.size,
-            modified: e.modified,
-            sha256: e.sha256.clone(),
-        })
-        .collect();
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
     }
-    let stored = Stored { hub: hub.into(), account: account.into(), root: root.to_string_lossy().into_owned(), entries };
+    let stored = Stored { hub: hub.into(), account: account.into(), root: root.to_string_lossy().into_owned(), entries: entries.to_vec() };
     let tmp = file.with_extension("tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(&stored)?)?;
     fs::rename(tmp, file)

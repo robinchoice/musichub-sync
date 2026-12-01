@@ -25,7 +25,7 @@
 <main>
   {#if !info}
     <div class="center"><div class="spin"></div></div>
-  {:else if setup || !info.status.state}
+  {:else if setup}
     <Setup {info} />
   {:else if settings}
     <Settings {info} onback={() => (settings = false)} />
