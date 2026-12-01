@@ -201,6 +201,14 @@ fn a_stem_replaced_in_the_hub_comes_down_again() {
 }
 
 #[test]
+fn regression_an_untouched_stem_readded_in_the_hub_under_the_same_name_is_not_put_aside() {
+    let (index, disk) = synced();
+    let mut state = hub();
+    state.projects[0].tracks[0].stems[0] = stem("s2", "Drums", 40, "drums-2");
+    assert_eq!(plan(&state, &index, &disk, NOW), vec![Action::Download { path: DRUMS.into(), kind: Kind::Stem, remote_id: "s2".into() }]);
+}
+
+#[test]
 fn a_new_file_in_stems_becomes_a_stem() {
     let (index, mut disk) = synced();
     disk.push(file("Tiefgang/Nachtbus/Stems/Bass.wav", 70, OLD, None));

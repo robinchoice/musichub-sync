@@ -306,11 +306,15 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
             (None, None) => actions.push(Action::Download { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into() }),
             (None, Some(d)) => {
                 done_disk.insert(&d.path);
-                if let Some(e) = by_path.get(path.as_str()) {
+                let old = by_path.get(path.as_str()).copied();
+                if let Some(e) = old {
                     done_index.insert(&e.path);
                 }
                 if d.sha256.is_some() && d.sha256.as_deref() == x.sha256 {
                     actions.push(Action::Remember { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into() });
+                } else if old.is_some_and(|e| e.unchanged(d) && !remote_path.contains_key(e.remote_id.as_str())) {
+                    // The hub's former file here, gone from the hub and untouched locally: the new one replaces it
+                    actions.push(Action::Download { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into() });
                 } else if !settled(d) {
                     actions.push(Action::Skip { path: path.clone(), reason: SkipReason::Busy });
                 } else {

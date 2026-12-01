@@ -195,9 +195,15 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
     // Server, folder and token the syncer was built for; any of them changing means a fresh one
     let mut syncer: Option<(String, PathBuf, String, Syncer<HttpHub>)> = None;
     loop {
-        let config = app.state::<Shared>().config.lock().unwrap().clone();
+        // Read under one lock: a login changes session and account together, a round never pairs one account's folder with another's session
+        let shared = app.state::<Shared>();
+        let (config, token) = {
+            let config = shared.config.lock().unwrap();
+            let token = token(&config.server());
+            (config.clone(), token)
+        };
         let server = config.server();
-        match (token(&server), &config.folder) {
+        match (token, &config.folder) {
             (None, _) => {
                 // Logged out: nothing of the old session (token, the hub's last state) stays around
                 syncer = None;
@@ -356,10 +362,11 @@ fn login_start(app: AppHandle, shared: State<Shared>) -> Result<serde_json::Valu
             match login::poll(&server, &polling) {
                 Ok(None) => continue,
                 Ok(Some(session)) => {
-                    if let Some(entry) = keyring(&server) {
-                        let _ = entry.set_password(&session.token);
-                    }
                     update_config(&app, &app.state::<Shared>(), |config| {
+                        // Under the config lock, with the account below: the sync loop reads both together
+                        if let Some(entry) = keyring(&server) {
+                            let _ = entry.set_password(&session.token);
+                        }
                         let account = session.user.email.to_lowercase();
                         if config.account.as_ref().is_some_and(|a| *a != account) {
                             // Another account: the setup asks again, suggesting a folder next to the old one

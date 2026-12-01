@@ -33,13 +33,20 @@
     return () => off.then((f) => f());
   });
 
+  // One login at a time: each start polls for its own code in the background
+  let starting = $state(false);
+
   async function login() {
+    if (starting) return;
+    starting = true;
     error = '';
     try {
       code = await invoke('login_start');
       step = 2;
     } catch (e) {
       error = String(e);
+    } finally {
+      starting = false;
     }
   }
 
@@ -77,7 +84,7 @@
     <h1 class="display">Dein Studio-Ordner, verbunden mit Music Hub</h1>
     <p class="muted">Bounces, die du hier speicherst, landen als neue Version im Hub. Was deine Band hochlädt, liegt automatisch hier.</p>
     {#if error}<p class="error">{error}</p>{/if}
-    <div class="row"><button class="btn primary" onclick={login}>Anmelden</button></div>
+    <div class="row"><button class="btn primary" onclick={login} disabled={starting}>Anmelden</button></div>
   {:else if step === 2}
     <h1 class="display">Bestätige im Browser</h1>
     <p class="muted">Der Browser hat sich geöffnet. Prüf, dass dort derselbe Code steht, und tipp auf „Verbinden“.</p>
