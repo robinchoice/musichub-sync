@@ -209,7 +209,8 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
                 syncer = None;
                 set_status(&app, |s| s.state = "login".into());
             }
-            (Some(_), folder) if !config.ready || folder.is_none() => set_status(&app, |s| s.state = "setup".into()),
+            (Some(_), None) => set_status(&app, |s| s.state = "setup".into()),
+            (Some(_), Some(_)) if !config.ready => set_status(&app, |s| s.state = "setup".into()),
             (Some(_), _) if config.paused => set_status(&app, |s| s.state = "paused".into()),
             (Some(token), Some(folder)) => {
                 let fresh = !matches!(&syncer, Some((s, f, t, _)) if *s == server && f == folder && *t == token);
