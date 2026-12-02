@@ -146,12 +146,12 @@ fn save_config(app: &AppHandle, config: &Config) {
 }
 
 // One entry per server, so a session never goes to a hub it didn't come from
-fn keyring(server: &str) -> Option<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, server).ok()
+fn keyring(server: &str) -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new(KEYRING_SERVICE, server)
 }
 
 fn token(server: &str) -> Option<String> {
-    keyring(server)?.get_password().ok()
+    keyring(server).ok()?.get_password().ok()
 }
 
 fn default_folder(app: &AppHandle) -> PathBuf {
@@ -264,7 +264,7 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
                         });
                     }
                     Err(Error::Unauthorized) => {
-                        if let Some(entry) = keyring(&server) {
+                        if let Ok(entry) = keyring(&server) {
                             let _ = entry.delete_credential();
                         }
                         syncer = None;
@@ -324,14 +324,15 @@ fn kick(shared: &Shared) {
 }
 
 // Every setting changes here: under the lock, saved, and the running round ends for one with the new settings
-fn update_config(app: &AppHandle, shared: &Shared, f: impl FnOnce(&mut Config)) {
-    let config = {
+fn update_config<R>(app: &AppHandle, shared: &Shared, f: impl FnOnce(&mut Config) -> R) -> R {
+    let (config, result) = {
         let mut config = shared.config.lock().unwrap();
-        f(&mut config);
-        config.clone()
+        let result = f(&mut config);
+        (config.clone(), result)
     };
     save_config(app, &config);
     kick(shared);
+    result
 }
 
 #[tauri::command]
@@ -362,13 +363,11 @@ fn login_start(app: AppHandle, shared: State<Shared>) -> Result<serde_json::Valu
             match login::poll(&server, &polling) {
                 Ok(None) => continue,
                 Ok(Some(session)) => {
-                    let mut failed = None;
-                    update_config(&app, &app.state::<Shared>(), |config| {
+                    let saved = update_config(&app, &app.state::<Shared>(), |config| {
                         // Under the config lock, with the account below: the sync loop reads both together
-                        if let Err(e) = keyring::Entry::new(KEYRING_SERVICE, &server).and_then(|entry| entry.set_password(&session.token)) {
+                        if let Err(e) = keyring(&server).and_then(|entry| entry.set_password(&session.token)) {
                             // No stored session: keep the account as it was and tell the user instead of a silent return to the login
-                            failed = Some(format!("Anmeldung nicht gespeichert: {e}"));
-                            return;
+                            return Err(format!("Anmeldung nicht gespeichert: {e}"));
                         }
                         let account = session.user.email.to_lowercase();
                         if config.account.as_ref().is_some_and(|a| *a != account) {
@@ -380,8 +379,9 @@ fn login_start(app: AppHandle, shared: State<Shared>) -> Result<serde_json::Valu
                         }
                         config.account = Some(account);
                         config.email = Some(session.user.email);
+                        Ok(())
                     });
-                    if let Some(e) = failed {
+                    if let Err(e) = saved {
                         let _ = app.emit("login-failed", e);
                     }
                     return;
@@ -494,7 +494,7 @@ fn logout(app: AppHandle, shared: State<Shared>) {
     update_config(&app, &shared, |config| {
         let server = config.server();
         let token = token(&server);
-        if let Some(entry) = keyring(&server) {
+        if let Ok(entry) = keyring(&server) {
             let _ = entry.delete_credential();
         }
         if let Some(token) = token {
