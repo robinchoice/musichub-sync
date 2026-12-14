@@ -183,6 +183,12 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
     let by_path: HashMap<&str, &IndexEntry> = index.iter().map(|e| (e.path.as_str(), e)).collect();
     let by_id: HashMap<&str, &IndexEntry> = index.iter().map(|e| (e.remote_id.as_str(), e)).collect();
     let on_disk: HashMap<&str, &DiskFile> = disk.iter().map(|d| (d.path.as_str(), d)).collect();
+    // Index entries by folder, in index order: the searches below only ever look at the folder of a disk file
+    let mut in_folder: HashMap<&str, Vec<&IndexEntry>> = HashMap::new();
+    for e in &index {
+        in_folder.entry(folder_of(&e.path)).or_default().push(e);
+    }
+    let in_folder_of = |path: &str| in_folder.get(folder_of(path)).into_iter().flatten().copied();
     let settled = |d: &DiskFile| now.saturating_sub(d.modified) >= SETTLE_SECS;
 
     // Disk paths and index entries already dealt with
@@ -194,9 +200,8 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
         if !is_aside(file_of(&d.path)) || by_path.contains_key(d.path.as_str()) || d.sha256.is_none() {
             continue;
         }
-        let twin = index.iter().find(|e| {
-            folder_of(&e.path) == folder_of(&d.path)
-                && !on_disk.contains_key(e.path.as_str())
+        let twin = in_folder_of(&d.path).find(|e| {
+            !on_disk.contains_key(e.path.as_str())
                 && e.sha256 == d.sha256
                 && remote_path.get(e.remote_id.as_str()) == Some(&e.path)
         });
@@ -222,13 +227,12 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
         let Some((number, label)) = parse_version_file(file_of(&d.path)) else { continue };
         let gone_twin = |e: &&IndexEntry| {
             e.kind == Kind::Version
-                && folder_of(&e.path) == folder_of(&d.path)
                 && !on_disk.contains_key(e.path.as_str())
                 && e.size == d.size
                 && parse_version_file(file_of(&e.path)).is_some_and(|(n, _)| n == number)
                 && remote_path.contains_key(e.remote_id.as_str())
         };
-        if let Some(e) = index.iter().find(|e| gone_twin(e) && e.sha256.is_some() && e.sha256 == d.sha256) {
+        if let Some(e) = in_folder_of(&d.path).find(|e| gone_twin(e) && e.sha256.is_some() && e.sha256 == d.sha256) {
             actions.push(Action::Relabel {
                 from: e.path.clone(),
                 to: d.path.clone(),
@@ -238,7 +242,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
             done_disk.insert(&d.path);
             done_index.insert(&e.path);
         } else if d.sha256.is_none() {
-            if let Some(e) = index.iter().find(|e| gone_twin(e)) {
+            if let Some(e) = in_folder_of(&d.path).find(|e| gone_twin(e)) {
                 actions.push(Action::Skip { path: d.path.clone(), reason: SkipReason::Busy });
                 done_disk.insert(&d.path);
                 done_index.insert(&e.path);
@@ -327,6 +331,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
     }
 
     // Files the hub doesn't have
+    let mut folders = None;
     for d in &disk {
         if done_disk.contains(d.path.as_str()) {
             continue;
@@ -355,7 +360,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
             actions.push(Action::Skip { path: d.path.clone(), reason: SkipReason::Busy });
             continue;
         }
-        actions.push(upload_new(remote, d));
+        actions.push(upload_new(folders.get_or_insert_with(|| Folders::of(remote)), d));
     }
 
     // Index entries whose file is gone on both sides need no action; the caller drops what the plan doesn't mention
@@ -371,11 +376,32 @@ fn track_of<'a>(remote: &'a remote::State, version_id: &str) -> &'a str {
         .map_or("", |t| t.id.as_str())
 }
 
-fn upload_new(remote: &remote::State, d: &DiskFile) -> Action {
+// The hub's projects and their tracks by folder name. Without case, like the collisions: "mix" is the folder of
+// the project "Mix", not a new one. Of two alike the first counts.
+struct Folders<'a> {
+    projects: HashMap<String, (&'a remote::Project, HashMap<String, &'a remote::Track>)>,
+}
+
+impl<'a> Folders<'a> {
+    fn of(remote: &'a remote::State) -> Self {
+        let mut projects = HashMap::new();
+        for p in &remote.projects {
+            projects.entry(safe_name(&p.name).to_lowercase()).or_insert_with(|| {
+                let mut tracks = HashMap::new();
+                for t in &p.tracks {
+                    tracks.entry(safe_name(&t.name).to_lowercase()).or_insert(t);
+                }
+                (p, tracks)
+            });
+        }
+        Folders { projects }
+    }
+}
+
+fn upload_new(folders: &Folders, d: &DiskFile) -> Action {
     let parts: Vec<&str> = d.path.split('/').collect();
-    // Without case, like the collisions: "mix" is the folder of the project "Mix", not a new one
-    let same = |name: &str, dir: &str| safe_name(name).to_lowercase() == dir.to_lowercase();
-    let project = remote.projects.iter().find(|p| same(&p.name, parts[0]));
+    let found = folders.projects.get(&parts[0].to_lowercase());
+    let project = found.map(|(p, _)| *p);
     if parts.len() >= 2 && project.is_some_and(|p| !p.can_upload) {
         return Action::Skip { path: d.path.clone(), reason: SkipReason::NoUploadRights };
     }
@@ -384,7 +410,7 @@ fn upload_new(remote: &remote::State, d: &DiskFile) -> Action {
         None => ProjectRef::New(parts[0].into()),
     };
     let track_ref = |dir: &str| {
-        match project.and_then(|p| p.tracks.iter().find(|t| same(&t.name, dir))) {
+        match found.and_then(|(_, tracks)| tracks.get(&dir.to_lowercase())) {
             Some(t) => TrackRef::Existing(t.id.clone()),
             None => TrackRef::New { project: project_ref(), name: dir.into() },
         }

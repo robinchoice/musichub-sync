@@ -302,6 +302,37 @@ fn a_relabel_sticks_to_the_version_with_that_number() {
 }
 
 #[test]
+fn renamed_files_find_their_twin_in_their_own_track_only() {
+    // Two tracks with the same files, deleted locally in the other one; its entries come first in the index
+    let mut state = hub();
+    let mut other = state.projects[0].tracks[0].clone();
+    other.id = "t2".into();
+    other.name = "Morgengrauen".into();
+    other.versions[0].id = "v2".into();
+    other.versions[0].sha256 = Some("hash-v1".into());
+    other.stems[0].id = "s2".into();
+    state.projects[0].tracks.push(other);
+    let (mut index, mut disk) = synced();
+    let v1_other = "Tiefgang/Morgengrauen/Versionen/v1 Rough Mix.wav";
+    let drums_other = "Tiefgang/Morgengrauen/Stems/Drums.wav";
+    index.insert(0, entry(v1_other, Kind::Version, "v2", 100, "hash-v1"));
+    index.insert(1, entry(drums_other, Kind::Stem, "s2", 50, "drums-1"));
+    disk[0] = file("Tiefgang/Nachtbus/Versionen/v1 Final.wav", 100, OLD, Some("hash-v1"));
+    disk[1] = file("Tiefgang/Nachtbus/Stems/Drums (lokal).wav", 50, OLD, Some("drums-1"));
+    let actions = plan(&state, &index, &disk, NOW);
+    assert_eq!(
+        actions,
+        vec![
+            Action::Download { path: DRUMS.into(), kind: Kind::Stem, remote_id: "s1".into() },
+            Action::Skip { path: "Tiefgang/Nachtbus/Stems/Drums (lokal).wav".into(), reason: SkipReason::LocalOnly },
+            Action::Relabel { from: V1.into(), to: "Tiefgang/Nachtbus/Versionen/v1 Final.wav".into(), version_id: "v1".into(), label: Some("Final".into()) },
+            Action::TrashRemote { path: drums_other.into(), kind: Kind::Stem, remote_id: "s2".into() },
+            Action::TrashRemote { path: v1_other.into(), kind: Kind::Version, remote_id: "v2".into() },
+        ]
+    );
+}
+
+#[test]
 fn a_renamed_version_file_not_yet_hashed_holds_both_names() {
     let (index, mut disk) = synced();
     disk[0] = file("Tiefgang/Nachtbus/Versionen/v1 Final.wav", 100, NOW - 1, None);
