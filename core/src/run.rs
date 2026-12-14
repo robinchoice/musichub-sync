@@ -7,8 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::hub::{Error, Hub, Result};
 use crate::layout::{aside_path, file_of, safe_name, stem_file, stem_name, version_file, STEMS, VERSIONS};
+use crate::index::{self, Change};
 use crate::plan::{plan, Action, IndexEntry, Kind, ProjectRef, SkipReason, TrackRef};
-use crate::{index, remote, scan};
+use crate::{remote, scan};
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Problem {
@@ -99,6 +100,7 @@ impl<H: Hub> Syncer<H> {
             root: &self.root,
             remote: &remote,
             entries,
+            changes: Vec::new(),
             report: Report::default(),
             projects: HashMap::new(),
             tracks: HashMap::new(),
@@ -107,17 +109,17 @@ impl<H: Hub> Syncer<H> {
             files,
         };
         run.report.skipped.extend(shadowed.iter().map(|p| (safe_name(&p.name), SkipReason::Collision)));
-        // Written after every action: a crash mid-round must not leave an index that calls a renamed file deleted
+        // On disk after every action: a crash mid-round must not leave an index that calls a renamed file deleted
         let origin = self.hub.origin();
-        let save = |entries: &[IndexEntry]| index::save(&self.index_file, &origin, &self.account, &self.root, [entries, &kept].concat());
+        let all = |entries: &[IndexEntry]| [entries, &kept].concat();
+        let save = |entries: &[IndexEntry]| index::save(&self.index_file, &origin, &self.account, &self.root, all(entries));
+        let mut journal: Option<String> = None;
         let mut result = Ok(());
         for action in actions {
             if stop() {
                 break;
             }
             let path = action_path(&action).to_string();
-            // A skip leaves the index as it is
-            let changes = !matches!(action, Action::Skip { .. });
             match run.apply(action) {
                 Ok(()) => {}
                 Err(e @ (Error::Unauthorized | Error::Network(_))) => {
@@ -126,8 +128,12 @@ impl<H: Hub> Syncer<H> {
                 }
                 Err(e) => run.report.problems.push(Problem { path, message: e.to_string() }),
             }
-            if changes {
-                save(&run.entries)?;
+            if !run.changes.is_empty() {
+                match &journal {
+                    None => journal = Some(index::begin(&self.index_file, &origin, &self.account, &self.root, all(&run.entries))?),
+                    Some(journal) => index::append(&self.index_file, journal, &run.changes)?,
+                }
+                run.changes.clear();
             }
         }
 
@@ -163,6 +169,8 @@ struct Run<'a, H: Hub> {
     root: &'a Path,
     remote: &'a remote::State,
     entries: Vec<IndexEntry>,
+    // What the current action changed in `entries`, for the journal
+    changes: Vec<Change>,
     report: Report,
     // Created during this round, by name
     projects: HashMap<String, String>,
@@ -187,20 +195,24 @@ impl<H: Hub> Run<'_, H> {
 
     fn remember(&mut self, path: &str, kind: Kind, remote_id: &str, sha256: Option<String>) -> Result<()> {
         let meta = fs::metadata(self.abs(path)?)?;
-        self.forget(path);
-        self.entries.push(IndexEntry {
+        self.change(Change::Put(IndexEntry {
             path: path.into(),
             kind,
             remote_id: remote_id.into(),
             size: meta.len(),
             modified: scan::modified_secs(&meta),
             sha256,
-        });
+        }));
         Ok(())
     }
 
     fn forget(&mut self, path: &str) {
-        self.entries.retain(|e| e.path != path);
+        self.change(Change::Forget(path.into()));
+    }
+
+    fn change(&mut self, change: Change) {
+        change.apply(&mut self.entries);
+        self.changes.push(change);
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {

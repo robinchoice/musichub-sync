@@ -376,6 +376,28 @@ fn a_crash_mid_round_does_not_trash_the_version_saved_over_before_it() {
 }
 
 #[test]
+fn a_crash_after_journaled_actions_keeps_what_they_did() {
+    let mut s = setup(FakeHub { crash_at_upload: Some(2), ..FakeHub::new() });
+    s.round();
+    let first = s.syncer.hub.versions()[0].id.clone();
+    // The stem goes up first and begins the journal; the version saved over after it is only in the journal
+    s.write(DRUMS, b"drums, louder");
+    s.write(V1, b"mix one, louder");
+    s.write("Tiefgang/Nachtbus/Versionen/Nachtbus Final.wav", b"mix two");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.syncer.run(&[], later(), || false, |_| {})));
+    assert!(crashed.is_err());
+    let hub = std::mem::replace(&mut s.syncer, Syncer::new(FakeHub::default(), &s.root, s._dir.path(), "a@band.de")).hub;
+    s.syncer.hub = FakeHub { crash_at_upload: None, ..hub };
+    s.round();
+    let versions = s.syncer.hub.versions();
+    assert!(versions.iter().any(|v| v.id == first), "{versions:?}");
+    assert_eq!(versions.len(), 3, "{versions:?}");
+    assert_eq!(s.read(DRUMS), b"drums, louder");
+    assert_eq!(s.read(V1), b"mix one");
+    s.settled();
+}
+
+#[test]
 fn a_stopped_round_ends_after_the_current_action_and_the_next_one_finishes() {
     let mut s = setup(FakeHub::new());
     let asked = std::cell::Cell::new(0);
