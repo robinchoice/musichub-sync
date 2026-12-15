@@ -45,6 +45,7 @@ struct Journaled {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Change {
+    Recase(std::collections::HashMap<String, String>),
     Forget(String),
     // Replaces what the index held for the entry's path
     Put(IndexEntry),
@@ -53,6 +54,13 @@ pub(crate) enum Change {
 impl Change {
     pub(crate) fn apply(&self, entries: &mut Vec<IndexEntry>) {
         match self {
+            Change::Recase(paths) => {
+                for entry in entries {
+                    if let Some(path) = paths.get(&entry.path) {
+                        entry.path.clone_from(path);
+                    }
+                }
+            }
             Change::Forget(path) => entries.retain(|e| e.path != *path),
             Change::Put(entry) => {
                 entries.retain(|e| e.path != entry.path);

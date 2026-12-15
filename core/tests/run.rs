@@ -398,17 +398,16 @@ fn a_crash_after_journaled_actions_keeps_what_they_did() {
 }
 
 #[test]
-fn a_stopped_round_ends_after_the_current_action_and_the_next_one_finishes() {
+fn regression_update_requested_during_transfer_waits_for_the_file_and_its_index() {
     let mut s = setup(FakeHub::new());
-    let asked = std::cell::Cell::new(0);
-    let report = s
-        .syncer
-        .run(&[], later(), || {
-            asked.set(asked.get() + 1);
-            asked.get() > 1
-            }, |_| {})
-        .unwrap();
+    let installing = std::cell::Cell::new(false);
+    let report = s.syncer.run(&[], later(), || installing.get(), |_| installing.set(true)).unwrap();
     assert_eq!(report.downloaded.len(), 1);
+    let file = index::file_for(s._dir.path(), &s.syncer.hub.origin(), &s.root);
+    let entries = index::load(&file, &s.syncer.hub.origin(), "a@band.de", &s.root).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, DRUMS);
+    s.syncer = Syncer::new(s.syncer.hub, &s.root, s._dir.path(), "a@band.de");
     let report = s.round();
     assert_eq!(report.downloaded.len(), 1);
     assert_eq!(s.read(V1), b"mix one");
@@ -692,4 +691,66 @@ fn every_transfer_reports_its_progress_from_zero_to_its_size() {
     numbers.dedup();
     numbers.sort();
     assert_eq!(numbers, [1, 2], "{uploads:?}");
+}
+
+#[test]
+fn regression_case_only_folder_rename_keeps_ids_and_uses_the_local_folder() {
+    let mut s = setup(FakeHub::new());
+    s.round();
+    fs::rename(s.root.join("Tiefgang"), s.root.join("tiefgang")).unwrap();
+    s.settled();
+    assert_eq!(s.syncer.hub.versions()[0].id, "v2");
+    assert_eq!(s.syncer.hub.state.borrow().projects[0].tracks[0].stems[0].id, "s3");
+    s.syncer.hub.add_stem("t1", "Bass", b"bass");
+    s.round();
+    assert_eq!(s.read("tiefgang/Nachtbus/Stems/Bass.wav"), b"bass");
+    s.settled();
+    fs::remove_file(s.root.join(DRUMS.replace("Tiefgang", "tiefgang"))).unwrap();
+    s.round();
+    assert_eq!(s.syncer.hub.state.borrow().projects[0].tracks[0].stems.len(), 1);
+}
+
+#[test]
+fn regression_crash_during_conflict_download_keeps_the_hub_stem() {
+    for locked in [false, true] {
+        let mut s = setup(FakeHub::new());
+        s.round();
+        let other = s._dir.path().join("hub.wav");
+        fs::write(&other, b"hub cut").unwrap();
+        if locked {
+            s.syncer.hub.open_tracks.push("t1".into());
+        } else {
+            s.syncer.hub.replace_stem("t1", "s3", &other, "x", &|_| {}).unwrap();
+        }
+        s.write(DRUMS, b"my own cut");
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.syncer.run(&[], later(), || false, |p| {
+                if !p.upload && p.done > 0 {
+                    panic!("crash");
+                }
+            })
+        }));
+        assert!(crashed.is_err());
+        s.syncer = Syncer::new(s.syncer.hub, &s.root, s._dir.path(), "a@band.de");
+        s.round();
+        assert_eq!(s.syncer.hub.state.borrow().projects[0].tracks[0].stems.len(), 1);
+        assert_eq!(s.read(DRUMS), if locked { &b"drums"[..] } else { b"hub cut" });
+        assert_eq!(s.read("Tiefgang/Nachtbus/Stems/Drums (lokal).wav"), b"my own cut");
+        s.settled();
+    }
+}
+
+#[test]
+fn regression_lowercase_folders_keep_relabels_and_new_bounces_in_place() {
+    let mut s = setup(FakeHub::new());
+    s.round();
+    let track = s.root.join("Tiefgang/Nachtbus");
+    fs::rename(track.join("Versionen"), track.join("versionen")).unwrap();
+    fs::rename(track.join("Stems"), track.join("stems")).unwrap();
+    fs::rename(track.join("versionen/v1 Rough Mix.wav"), track.join("versionen/v1 Final.wav")).unwrap();
+    fs::write(track.join("stems/Bass.wav"), b"bass").unwrap();
+    let report = s.round();
+    assert_eq!(report.uploaded, ["Tiefgang/Nachtbus/stems/Bass.wav"]);
+    assert_eq!(s.syncer.hub.versions()[0].label.as_deref(), Some("Final"));
+    s.settled();
 }

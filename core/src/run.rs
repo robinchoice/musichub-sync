@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::hub::{Error, Hub, Result};
-use crate::layout::{aside_path, file_of, safe_name, stem_file, stem_name, version_file, STEMS, VERSIONS};
+use crate::layout::{aside_path, file_of, folder_of, safe_name, stem_file, stem_name, version_file, VERSIONS};
 use crate::index::{self, Change};
 use crate::plan::{plan, Action, IndexEntry, Kind, ProjectRef, SkipReason, TrackRef};
 use crate::{remote, scan};
@@ -101,6 +101,10 @@ impl<H: Hub> Syncer<H> {
             remote: &remote,
             entries,
             changes: Vec::new(),
+            index_file: &self.index_file,
+            account: &self.account,
+            kept,
+            journal: None,
             report: Report::default(),
             projects: HashMap::new(),
             tracks: HashMap::new(),
@@ -110,10 +114,6 @@ impl<H: Hub> Syncer<H> {
         };
         run.report.skipped.extend(shadowed.iter().map(|p| (safe_name(&p.name), SkipReason::Collision)));
         // On disk after every action: a crash mid-round must not leave an index that calls a renamed file deleted
-        let origin = self.hub.origin();
-        let all = |entries: &[IndexEntry]| [entries, &kept].concat();
-        let save = |entries: &[IndexEntry]| index::save(&self.index_file, &origin, &self.account, &self.root, all(entries));
-        let mut journal: Option<String> = None;
         let mut result = Ok(());
         for action in actions {
             if stop() {
@@ -128,19 +128,14 @@ impl<H: Hub> Syncer<H> {
                 }
                 Err(e) => run.report.problems.push(Problem { path, message: e.to_string() }),
             }
-            if !run.changes.is_empty() {
-                match &journal {
-                    None => journal = Some(index::begin(&self.index_file, &origin, &self.account, &self.root, all(&run.entries))?),
-                    Some(journal) => index::append(&self.index_file, journal, &run.changes)?,
-                }
-                run.changes.clear();
-            }
+            run.flush()?;
         }
 
         // Forget what is gone on both sides
         let ids: HashSet<&str> = remote.projects.iter().flat_map(|p| &p.tracks).flat_map(|t| t.versions.iter().map(|v| v.id.as_str()).chain(t.stems.iter().map(|s| s.id.as_str()))).collect();
         run.entries.retain(|e| ids.contains(e.remote_id.as_str()) || checked_path(&self.root, &e.path).is_ok_and(|p| p.exists()));
-        save(&run.entries)?;
+        run.entries.extend(run.kept);
+        index::save(&self.index_file, &self.hub.origin(), &self.account, &self.root, run.entries)?;
         result.map(|()| run.report)
     }
 }
@@ -151,6 +146,7 @@ fn is_transfer(action: &Action) -> bool {
 
 fn action_path(action: &Action) -> &str {
     match action {
+        Action::Recase(_) => "",
         Action::Download { path, .. }
         | Action::Remember { path, .. }
         | Action::UploadVersion { path, .. }
@@ -171,6 +167,10 @@ struct Run<'a, H: Hub> {
     entries: Vec<IndexEntry>,
     // What the current action changed in `entries`, for the journal
     changes: Vec<Change>,
+    index_file: &'a Path,
+    account: &'a str,
+    kept: Vec<IndexEntry>,
+    journal: Option<String>,
     report: Report,
     // Created during this round, by name
     projects: HashMap<String, String>,
@@ -215,6 +215,21 @@ impl<H: Hub> Run<'_, H> {
         self.changes.push(change);
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.changes.is_empty() {
+            // If an append fails mid-line, a retry must start a fresh journal.
+            if let Some(journal) = self.journal.take() {
+                index::append(self.index_file, &journal, &self.changes)?;
+                self.journal = Some(journal);
+            } else {
+                let all = [self.entries.as_slice(), &self.kept].concat();
+                self.journal = Some(index::begin(self.index_file, &self.hub.origin(), self.account, self.root, all)?);
+            }
+            self.changes.clear();
+        }
+        Ok(())
+    }
+
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         if from == to {
             return Ok(());
@@ -227,10 +242,13 @@ impl<H: Hub> Run<'_, H> {
     }
 
     // Puts a local file out of the hub's way, never over another file
-    fn move_aside(&self, from: &str, to: &str) -> Result<()> {
+    fn move_aside(&mut self, from: &str, to: &str) -> Result<()> {
         if self.abs(to)?.exists() {
             return Err(Error::Io(io::Error::new(io::ErrorKind::AlreadyExists, format!("{to} ist schon da"))));
         }
+        // A crash after the rename must never turn a pending download into a hub deletion.
+        self.forget(from);
+        self.flush()?;
         self.rename(from, to)
     }
 
@@ -319,12 +337,13 @@ impl<H: Hub> Run<'_, H> {
         }
     }
 
-    // The track's folder for a file somewhere inside it; a file straight in the project folder became its own track
-    fn track_dir(path: &str) -> String {
+    // Keep the local version folder's spelling. A mix in the project folder becomes its own track.
+    fn version_dir(path: &str) -> String {
         let parts: Vec<&str> = path.split('/').collect();
         match parts.as_slice() {
-            [project, file] => format!("{project}/{}", safe_name(&stem_name(file))),
-            [project, track, ..] => format!("{project}/{track}"),
+            [project, file] => format!("{project}/{}/{VERSIONS}", safe_name(&stem_name(file))),
+            [project, track, _] => format!("{project}/{track}/{VERSIONS}"),
+            [_, _, _, _] => folder_of(path).into(),
             _ => String::new(),
         }
     }
@@ -346,6 +365,10 @@ impl<H: Hub> Run<'_, H> {
             self.file += 1;
         }
         match action {
+            Action::Recase(paths) => {
+                self.change(Change::Recase(paths));
+                Ok(())
+            }
             Action::Download { path, kind, remote_id } => self.download(&path, kind, &remote_id),
             Action::Remember { path, kind, remote_id } => {
                 let sha = scan::sha256(&self.abs(&path)?)?;
@@ -364,13 +387,13 @@ impl<H: Hub> Run<'_, H> {
                 let track_id = self.track(&track)?;
                 let (version, sha) =
                     self.upload(&path, |hub, file, sha, progress| hub.upload_version(&track_id, file, label.as_deref(), parent_version_id.as_deref(), sha, progress))?;
-                let to = format!("{}/{VERSIONS}/{}", Self::track_dir(&path), version_file(&version));
+                let to = format!("{}/{}", Self::version_dir(&path), version_file(&version));
                 self.place_upload(&path, to, Kind::Version, &version.id, sha)
             }
             Action::UploadStem { path, track, name } => {
                 let track_id = self.track(&track)?;
                 let (stem, sha) = self.upload(&path, |hub, file, sha, progress| hub.upload_stem(&track_id, file, &name, sha, progress))?;
-                let to = format!("{}/{STEMS}/{}", Self::track_dir(&path), stem_file(&stem));
+                let to = format!("{}/{}", folder_of(&path), stem_file(&stem));
                 self.place_upload(&path, to, Kind::Stem, &stem.id, sha)
             }
             Action::ReplaceStem { path, stem_id } => {
@@ -385,7 +408,6 @@ impl<H: Hub> Run<'_, H> {
                     Err(Error::Conflict(message)) => {
                         let aside = aside_path(&path, |p| self.abs(p).is_ok_and(|p| p.exists()));
                         self.move_aside(&path, &aside)?;
-                        self.forget(&path);
                         self.download(&path, Kind::Stem, &stem_id)?;
                         self.report.problems.push(Problem { path: aside, message });
                         Ok(())
@@ -419,8 +441,6 @@ impl<H: Hub> Run<'_, H> {
             }
             Action::KeepAside { path, to, kind, remote_id } => {
                 self.move_aside(&path, &to)?;
-                // Nothing of the hub's lies here now; should the download fail, the next round fetches it again
-                self.forget(&path);
                 self.download(&path, kind, &remote_id)?;
                 self.report.problems.push(Problem { path: to, message: "Deine Fassung liegt daneben, die Datei aus dem Hub ist aktuell".into() });
                 Ok(())

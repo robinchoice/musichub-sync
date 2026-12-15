@@ -100,7 +100,11 @@ fn a_new_bounce_in_versionen_becomes_a_new_version() {
 
 #[test]
 fn regression_a_folder_differing_only_in_case_goes_into_the_existing_project_and_track() {
-    let (index, mut disk) = synced();
+    let (mut index, mut disk) = synced();
+    for (e, d) in index.iter_mut().zip(&mut disk) {
+        e.path = e.path.replace("Tiefgang/Nachtbus", "tiefgang/nachtbus");
+        d.path.clone_from(&e.path);
+    }
     disk.push(file("tiefgang/nachtbus/Versionen/Nachtbus Final.wav", 120, OLD, Some("x")));
     assert_eq!(
         plan(&hub(), &index, &disk, NOW),
@@ -490,4 +494,46 @@ fn without_upload_rights_new_files_stay_local() {
         plan(&state, &index, &disk, NOW),
         vec![Action::Skip { path: "Tiefgang/Nachtbus/Stems/Bass.wav".into(), reason: SkipReason::NoUploadRights }]
     );
+}
+
+#[test]
+fn regression_ambiguous_case_variants_never_replace_a_synced_file() {
+    let (index, mut disk) = synced();
+    disk.push(file("Tiefgang/Nachtbus/Stems/DRUMS.wav", 40, OLD, Some("other")));
+    assert!(matches!(plan(&hub(), &index, &disk, NOW).as_slice(), [Action::Skip { reason: SkipReason::Collision, .. }]));
+}
+
+#[test]
+fn regression_unhashed_local_copies_never_trash_the_originals() {
+    let (index, mut disk) = synced();
+    for d in &mut disk {
+        d.path = d.path.replace(".wav", " (lokal).wav");
+        d.modified = NOW - 1;
+    }
+    for (now, expected) in [(NOW, SkipReason::Busy), (NOW + 60, SkipReason::Unreadable)] {
+        let actions = plan(&hub(), &index, &disk, now);
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(actions.iter().all(|a| matches!(a, Action::Skip { reason, .. } if *reason == expected)));
+    }
+}
+
+#[test]
+fn regression_ambiguous_folders_block_deletions_and_new_downloads() {
+    let (index, mut disk) = synced();
+    disk.pop();
+    disk.push(file("Tiefgang/Nachtbus/Stems/one.txt", 1, OLD, None));
+    disk.push(file("Tiefgang/Nachtbus/stems/two.txt", 1, OLD, None));
+    let mut state = hub();
+    state.projects[0].tracks[0].stems.push(stem("s2", "Bass", 42, "bass"));
+    assert!(matches!(plan(&state, &index, &disk, NOW).as_slice(), [Action::Skip { reason: SkipReason::Collision, .. }]));
+}
+
+#[test]
+fn regression_colliding_local_copies_cannot_hide_a_pending_rename() {
+    let (index, mut disk) = synced();
+    disk.pop();
+    for name in ["Drums", "DRUMS"] {
+        disk.push(file(&format!("Tiefgang/Nachtbus/Stems/{name} (lokal).wav"), 50, NOW, None));
+    }
+    assert!(matches!(plan(&hub(), &index, &disk, NOW).as_slice(), [Action::Skip { reason: SkipReason::Collision, .. }]));
 }

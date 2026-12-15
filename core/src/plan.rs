@@ -64,18 +64,21 @@ pub enum TrackRef {
 pub enum SkipReason {
     // Still being written
     Busy,
+    Unreadable,
     NotAudio,
     NoUploadRights,
     // Not inside a project folder, or nested too deep
     Unplaced,
     // The user's own copy "(lokal)" next to the hub's file
     LocalOnly,
-    // More than one thing in the hub would take this path; nothing under it is touched on either side
+    // More than one name takes this path; nothing under it is touched on either side
     Collision,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    // Match the index to the spelling on disk before acting on those paths
+    Recase(HashMap<String, String>),
     // Fetch the hub's file to `path`, replacing what's there
     Download { path: String, kind: Kind, remote_id: String },
     // The file on disk already is the hub's file; only the index learns about it
@@ -131,14 +134,38 @@ fn collisions(remote: &remote::State) -> Vec<String> {
             out.extend(taken_twice(track.stems.iter().map(|s| join(&[&track_dir, STEMS, &stem_file(s)]))));
         }
     }
-    out.sort();
-    out.dedup();
     out
 }
 
 pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now: u64) -> Vec<Action> {
     // A colliding path stays out on both sides, with everything under it, until someone renames one of the two
-    let collisions = collisions(remote);
+    let mut collisions = collisions(remote);
+    // Keep the spelling of an existing file or its closest unambiguous parent.
+    let mut local = HashMap::new();
+    for d in disk {
+        let mut path = d.path.as_str();
+        while !path.is_empty() {
+            let first = *local.entry(path.to_lowercase()).or_insert(path);
+            if first != path {
+                // A colliding safety copy can stand for a missing original in this folder.
+                let blocked = if path == d.path && path.contains('/') && is_aside(file_of(path)) { folder_of(path) } else { path };
+                collisions.push(blocked.to_owned());
+            }
+            path = folder_of(path);
+        }
+    }
+    collisions.sort();
+    collisions.dedup();
+    let resolve = |path: &str| {
+        let mut prefix = path;
+        while !prefix.is_empty() {
+            if let Some(actual) = local.get(&prefix.to_lowercase()) {
+                return format!("{actual}{}", &path[prefix.len()..]);
+            }
+            prefix = folder_of(prefix);
+        }
+        path.to_owned()
+    };
     let lower: Vec<String> = collisions.iter().map(|c| c.to_lowercase()).collect();
     let collides = |path: &str| {
         let path = path.to_lowercase();
@@ -155,7 +182,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
         for track in &project.tracks {
             let track_dir = safe_name(&track.name);
             for v in &track.versions {
-                let path = join(&[&project_dir, &track_dir, VERSIONS, &version_file(v)]);
+                let path = resolve(&join(&[&project_dir, &track_dir, VERSIONS, &version_file(v)]));
                 if collides(&path) {
                     colliding_ids.insert(&v.id);
                     continue;
@@ -164,7 +191,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
                 expected.insert(path, Expected { kind: Kind::Version, remote_id: &v.id, size: v.file_size, sha256: v.sha256.as_deref() });
             }
             for s in &track.stems {
-                let path = join(&[&project_dir, &track_dir, STEMS, &stem_file(s)]);
+                let path = resolve(&join(&[&project_dir, &track_dir, STEMS, &stem_file(s)]));
                 if collides(&path) {
                     colliding_ids.insert(&s.id);
                     continue;
@@ -176,9 +203,23 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
     }
 
     // What the hub holds on a colliding path stays out too, wherever its file lies now (e.g. under the project's old name)
-    let held: HashSet<&str> = index.iter().filter(|e| colliding_ids.contains(e.remote_id.as_str())).map(|e| e.path.as_str()).collect();
-    let index: Vec<IndexEntry> = index.iter().filter(|e| !collides(&e.path) && !held.contains(e.path.as_str())).cloned().collect();
-    let disk: Vec<DiskFile> = disk.iter().filter(|d| !collides(&d.path) && !held.contains(d.path.as_str())).cloned().collect();
+    let held: HashSet<String> = index.iter().filter(|e| colliding_ids.contains(e.remote_id.as_str())).map(|e| e.path.to_lowercase()).collect();
+    let mut index: Vec<IndexEntry> = index.iter().filter(|e| !collides(&e.path) && !held.contains(&e.path.to_lowercase())).cloned().collect();
+    let mut recased = HashMap::new();
+    for e in &mut index {
+        let path = match remote_path.get(e.remote_id.as_str()) {
+            Some(path) if path.to_lowercase() == e.path.to_lowercase() => path.clone(),
+            _ => resolve(&e.path),
+        };
+        if path != e.path {
+            recased.insert(e.path.clone(), path.clone());
+            e.path = path;
+        }
+    }
+    if !recased.is_empty() {
+        actions.push(Action::Recase(recased));
+    }
+    let disk: Vec<DiskFile> = disk.iter().filter(|d| !collides(&d.path) && !held.contains(&d.path.to_lowercase())).cloned().collect();
 
     let by_path: HashMap<&str, &IndexEntry> = index.iter().map(|e| (e.path.as_str(), e)).collect();
     let by_id: HashMap<&str, &IndexEntry> = index.iter().map(|e| (e.remote_id.as_str(), e)).collect();
@@ -197,7 +238,22 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
 
     // A synced file renamed to "(lokal)": the user keeps that copy, the hub's file comes back next to it
     for d in &disk {
-        if !is_aside(file_of(&d.path)) || by_path.contains_key(d.path.as_str()) || d.sha256.is_none() {
+        if !is_aside(file_of(&d.path)) || by_path.contains_key(d.path.as_str()) {
+            continue;
+        }
+        if d.sha256.is_none() {
+            let mut possible = false;
+            for e in in_folder_of(&d.path) {
+                if e.size == d.size && !on_disk.contains_key(e.path.as_str()) && remote_path.get(e.remote_id.as_str()) == Some(&e.path) {
+                    possible = true;
+                    done_index.insert(&e.path);
+                }
+            }
+            if possible {
+                let reason = if settled(d) { SkipReason::Unreadable } else { SkipReason::Busy };
+                actions.push(Action::Skip { path: d.path.clone(), reason });
+                done_disk.insert(&d.path);
+            }
             continue;
         }
         let twin = in_folder_of(&d.path).find(|e| {
@@ -217,7 +273,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
     // content appeared. Number and size alone prove nothing: the file may have been saved over as well, and
     // that content has to go up. Until the new file is hashed, both names wait.
     for d in &disk {
-        if done_disk.contains(d.path.as_str()) || by_path.contains_key(d.path.as_str()) || expected.contains_key(&d.path) || !file_of(folder_of(&d.path)).eq(VERSIONS) {
+        if done_disk.contains(d.path.as_str()) || by_path.contains_key(d.path.as_str()) || expected.contains_key(&d.path) || !file_of(folder_of(&d.path)).eq_ignore_ascii_case(VERSIONS) {
             continue;
         }
         if is_aside(file_of(&d.path)) {
@@ -430,10 +486,10 @@ fn upload_new(folders: &Folders, d: &DiskFile) -> Action {
             parent_version_id: None,
         },
         [_, track, _] => Action::UploadVersion { path: d.path.clone(), track: track_ref(track), label: version_label(), parent_version_id: None },
-        [_, track, folder, _] if *folder == VERSIONS => {
+        [_, track, folder, _] if folder.eq_ignore_ascii_case(VERSIONS) => {
             Action::UploadVersion { path: d.path.clone(), track: track_ref(track), label: version_label(), parent_version_id: None }
         }
-        [_, track, folder, file] if *folder == STEMS => Action::UploadStem { path: d.path.clone(), track: track_ref(track), name: stem_name(file) },
+        [_, track, folder, file] if folder.eq_ignore_ascii_case(STEMS) => Action::UploadStem { path: d.path.clone(), track: track_ref(track), name: stem_name(file) },
         _ => Action::Skip { path: d.path.clone(), reason: SkipReason::Unplaced },
     }
 }
