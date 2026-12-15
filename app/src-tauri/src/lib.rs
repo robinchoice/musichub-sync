@@ -12,9 +12,10 @@ use musichub_sync_core::hub::{Error, HttpHub, Hub};
 use musichub_sync_core::layout::file_of;
 use musichub_sync_core::login;
 use musichub_sync_core::plan::SkipReason;
-use musichub_sync_core::remote;
-use musichub_sync_core::run::{Problem, Progress, Syncer};
-use serde::{Deserialize, Serialize};
+use musichub_sync_core::run::{Problem, Syncer};
+
+mod state;
+use state::{Config, ProjectInfo, Status, UpdateInfo};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -24,94 +25,11 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_positioner::{Position, WindowExt};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-const DEFAULT_SERVER: &str = "https://hub.pleasance.org";
 const ROUND: Duration = Duration::from_secs(20);
 const KEYRING_SERVICE: &str = "org.pleasance.musichubsync";
 const UPDATE_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
 // A few updates a second are enough for the progress bar
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
-
-#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct Config {
-    server: Option<String>,
-    folder: Option<PathBuf>,
-    email: Option<String>,
-    // Whose folder it is; stays after a logout, so another account gets a folder of its own
-    account: Option<String>,
-    excluded: Vec<String>,
-    paused: bool,
-    // Set once the user went through the setup
-    ready: bool,
-}
-
-impl Config {
-    fn server(&self) -> String {
-        self.server.clone().unwrap_or_else(|| std::env::var("MUSICHUB_URL").unwrap_or_else(|_| DEFAULT_SERVER.into()))
-    }
-}
-
-#[derive(Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct ProjectInfo {
-    id: String,
-    name: String,
-    tracks: usize,
-    bytes: u64,
-}
-
-impl From<&remote::Project> for ProjectInfo {
-    fn from(p: &remote::Project) -> Self {
-        ProjectInfo {
-            id: p.id.clone(),
-            name: p.name.clone(),
-            tracks: p.tracks.len(),
-            bytes: p.tracks.iter().map(|t| t.versions.iter().map(|v| v.file_size).sum::<u64>() + t.stems.iter().map(|s| s.file_size).sum::<u64>()).sum(),
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct Status {
-    // login | setup | synced | syncing | paused | offline | error
-    state: String,
-    message: Option<String>,
-    last_sync: Option<u64>,
-    busy: usize,
-    // The up- or download under way
-    transfer: Option<TransferInfo>,
-    problems: Vec<Problem>,
-    projects: Vec<ProjectInfo>,
-    update: Option<UpdateInfo>,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateInfo {
-    version: String,
-    installing: bool,
-    error: Option<String>,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TransferInfo {
-    name: String,
-    upload: bool,
-    // None when the size isn't known
-    percent: Option<u64>,
-    total: u64,
-    file: usize,
-    files: usize,
-}
-
-impl From<&Progress> for TransferInfo {
-    fn from(p: &Progress) -> Self {
-        let percent = (p.total > 0).then(|| (p.done * 100 / p.total).min(100));
-        TransferInfo { name: file_of(&p.path).to_string(), upload: p.upload, percent, total: p.total, file: p.file, files: p.files }
-    }
-}
 
 struct Shared {
     config: Mutex<Config>,
@@ -137,21 +55,13 @@ fn load_config(app: &AppHandle) -> Config {
     std::fs::read(config_file(app)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn save_config(app: &AppHandle, config: &Config) {
-    let file = config_file(app);
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(file, serde_json::to_vec_pretty(config).unwrap_or_default());
-}
-
 // One entry per server, so a session never goes to a hub it didn't come from
 fn keyring(server: &str) -> Result<keyring::Entry, keyring::Error> {
     keyring::Entry::new(KEYRING_SERVICE, server)
 }
 
-fn token(server: &str) -> Option<String> {
-    keyring(server).ok()?.get_password().ok()
+fn token(config: &Config) -> Option<String> {
+    config.verified_token(&keyring(&config.server()).ok()?.get_password().ok()?)
 }
 
 fn default_folder(app: &AppHandle) -> PathBuf {
@@ -167,6 +77,10 @@ fn set_status(app: &AppHandle, f: impl FnOnce(&mut Status)) {
     };
     update_tray(app, &status);
     let _ = app.emit("status", status);
+}
+
+fn round_status(app: &AppHandle, generation: u64, f: impl FnOnce(&mut Status)) {
+    set_status(app, |st| st.from_round(generation, f));
 }
 
 fn update_tray(app: &AppHandle, status: &Status) {
@@ -195,47 +109,68 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
     // Server, folder and token the syncer was built for; any of them changing means a fresh one
     let mut syncer: Option<(String, PathBuf, String, Syncer<HttpHub>)> = None;
     loop {
-        // Read under one lock: a login changes session and account together, a round never pairs one account's folder with another's session
         let shared = app.state::<Shared>();
-        let (config, token, server) = {
+        // This thread owns both the round and installation. The round has saved its index before we get here.
+        if shared.status.lock().unwrap().installing() {
+            let update = shared.update.lock().unwrap().clone().unwrap();
+            match tauri::async_runtime::block_on(update.download_and_install(|_, _| {}, || {})) {
+                Ok(()) => app.restart(),
+                Err(e) => set_status(&app, |st| st.install_failed(e.to_string())),
+            }
+        }
+        // Read both under the same lock as sign_in.
+        let (config, token, server, generation) = {
             let config = shared.config.lock().unwrap();
             let server = config.server();
-            (config.clone(), token(&server), server)
+            (config.clone(), token(&config), server, shared.status.lock().unwrap().generation)
         };
         match (token, &config.folder) {
             (None, _) => {
                 // Logged out: nothing of the old session (token, the hub's last state) stays around
                 syncer = None;
-                set_status(&app, |s| s.state = "login".into());
+                round_status(&app, generation, Status::logged_out);
             }
-            (Some(_), None) => set_status(&app, |s| s.state = "setup".into()),
-            (Some(_), Some(_)) if !config.ready => set_status(&app, |s| s.state = "setup".into()),
-            (Some(_), _) if config.paused => set_status(&app, |s| s.state = "paused".into()),
+            (Some(_), None) => round_status(&app, generation, |s| s.state = "setup".into()),
+            (Some(_), Some(_)) if !config.ready => round_status(&app, generation, |s| s.state = "setup".into()),
+            (Some(_), _) if config.paused => round_status(&app, generation, |s| s.state = "paused".into()),
             (Some(token), Some(folder)) => {
                 let fresh = !matches!(&syncer, Some((s, f, t, _)) if *s == server && f == folder && *t == token);
                 if fresh {
                     syncer = Some((server.clone(), folder.clone(), token.clone(), Syncer::new(HttpHub::new(&server, &token), folder, &index_dir(&app), config.account.as_deref().unwrap_or_default())));
                 }
                 let (_, _, _, s) = syncer.as_mut().unwrap();
-                set_status(&app, |st| st.state = "syncing".into());
+                round_status(&app, generation, |st| st.state = "syncing".into());
                 // Any setting changed in the popover (pause, folder, projects, logout) ends the round after the current
                 // action; its kick starts the next one right away with the new settings
                 let last_progress = Cell::new(None::<Instant>);
                 let result = s.run(
                     &config.excluded,
                     now(),
-                    || *app.state::<Shared>().config.lock().unwrap() != config,
+                    || {
+                        let changed = *shared.config.lock().unwrap() != config;
+                        let status = shared.status.lock().unwrap();
+                        changed || status.generation != generation || status.installing()
+                    },
                     |p| {
                         // Every new file and its end show right away, its bytes in between a few times a second
                         if p.done > 0 && p.done != p.total && last_progress.get().is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
                             return;
                         }
                         last_progress.set(Some(Instant::now()));
-                        set_status(&app, |st| st.transfer = Some(p.into()));
+                        round_status(&app, generation, |st| st.transfer = Some(p.into()));
                     },
                 );
-                // Each outcome below sends the status on; the round's transfers are over
-                app.state::<Shared>().status.lock().unwrap().transfer = None;
+                {
+                    let mut status = shared.status.lock().unwrap();
+                    if let Err(Error::Io(e)) = &result {
+                        status.install_failed(e.to_string());
+                    }
+                    if status.generation != generation {
+                        syncer = None;
+                        continue;
+                    }
+                    status.transfer = None;
+                }
                 let projects = s
                     .state()
                     .map(|state| state.projects.iter().map(Into::into).collect())
@@ -247,14 +182,15 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
                         problems.extend(report.skipped.iter().filter_map(|(path, reason)| {
                             let message = match reason {
                                 SkipReason::NoUploadRights => "Keine Upload-Rechte in diesem Projekt, die Datei bleibt lokal",
-                                SkipReason::Collision => "Im Hub heißt mehr als eins so, dieser Pfad bleibt außen vor",
+                                SkipReason::Collision => "Mehrere Namen passen zu diesem Pfad, er bleibt außen vor",
+                                SkipReason::Unreadable => "Lokale Kopie nicht lesbar, die Datei im Hub bleibt erhalten",
                                 SkipReason::LocalOnly => "Deine Fassung, bleibt lokal",
                                 SkipReason::Unplaced if !path.contains('/') => "Liegt in keinem Projektordner, leg die Datei in einen, dann geht sie hoch",
                                 _ => return None,
                             };
                             Some(Problem { path: path.clone(), message: message.into() })
                         }));
-                        set_status(&app, |st| {
+                        round_status(&app, generation, |st| {
                             st.state = if report.busy > 0 { "syncing".into() } else { "synced".into() };
                             st.message = None;
                             st.last_sync = Some(now());
@@ -264,17 +200,22 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
                         });
                     }
                     Err(Error::Unauthorized) => {
+                        let current = shared.config.lock().unwrap();
+                        if shared.status.lock().unwrap().generation != generation {
+                            continue;
+                        }
                         if let Ok(entry) = keyring(&server) {
                             let _ = entry.delete_credential();
                         }
+                        drop(current);
                         syncer = None;
-                        set_status(&app, |st| st.state = "login".into());
+                        round_status(&app, generation, Status::logged_out);
                     }
-                    Err(Error::Network(message)) => set_status(&app, |st| {
+                    Err(Error::Network(message)) => round_status(&app, generation, |st| {
                         st.state = "offline".into();
                         st.message = Some(message);
                     }),
-                    Err(e) => set_status(&app, |st| {
+                    Err(e) => round_status(&app, generation, |st| {
                         st.state = "error".into();
                         st.message = Some(e.to_string());
                     }),
@@ -309,10 +250,17 @@ fn update_loop(app: AppHandle) {
     loop {
         if let Some(update) = app.updater().ok().and_then(|u| tauri::async_runtime::block_on(u.check()).ok().flatten()) {
             let version = update.version.clone();
-            let new = app.state::<Shared>().update.lock().unwrap().replace(update).is_none_or(|old| old.version != version);
+            let mut new = false;
+            set_status(&app, |st| {
+                if !st.installing() {
+                    new = app.state::<Shared>().update.lock().unwrap().replace(update).is_none_or(|old| old.version != version);
+                    if new {
+                        st.update = Some(UpdateInfo { version: version.clone(), installing: false, error: None });
+                    }
+                }
+            });
             if new {
                 let _ = app.notification().builder().title("Update").body(format!("Music Hub Sync {version} ist da, installieren über das Music-Hub-Symbol")).show();
-                set_status(&app, |st| st.update = Some(UpdateInfo { version, installing: false, error: None }));
             }
         }
         thread::sleep(UPDATE_CHECK);
@@ -324,26 +272,32 @@ fn kick(shared: &Shared) {
 }
 
 // Every setting changes here: under the lock, saved, and the running round ends for one with the new settings
-fn update_config<R>(app: &AppHandle, shared: &Shared, f: impl FnOnce(&mut Config) -> R) -> R {
-    let (config, result) = {
-        let mut config = shared.config.lock().unwrap();
-        let result = f(&mut config);
-        (config.clone(), result)
-    };
-    save_config(app, &config);
+fn update_config(app: &AppHandle, shared: &Shared, f: impl FnOnce(&mut Config)) {
+    let mut config = shared.config.lock().unwrap();
+    f(&mut config);
+    let saved = config.save(&config_file(app));
+    let logged_out = config.email.is_none();
+    drop(config);
+    if logged_out {
+        set_status(app, |_| {});
+    } else if let Err(e) = saved {
+        set_status(app, |st| {
+            st.state = "error".into();
+            st.message = Some(e.to_string());
+        });
+    }
     kick(shared);
-    result
 }
 
 #[tauri::command]
 fn status(shared: State<Shared>, app: AppHandle) -> serde_json::Value {
-    let config = shared.config.lock().unwrap().clone();
+    let config = shared.config.lock().unwrap();
     let status = shared.status.lock().unwrap().clone();
     serde_json::json!({
         "status": status,
         "server": config.server(),
         "email": config.email,
-        "folder": config.folder.unwrap_or_else(|| default_folder(&app)),
+        "folder": config.folder.clone().unwrap_or_else(|| default_folder(&app)),
         "excluded": config.excluded,
         "paused": config.paused,
         "version": env!("CARGO_PKG_VERSION"),
@@ -363,26 +317,20 @@ fn login_start(app: AppHandle, shared: State<Shared>) -> Result<serde_json::Valu
             match login::poll(&server, &polling) {
                 Ok(None) => continue,
                 Ok(Some(session)) => {
-                    let saved = update_config(&app, &app.state::<Shared>(), |config| {
-                        // Under the config lock, with the account below: the sync loop reads both together
-                        if let Err(e) = keyring(&server).and_then(|entry| entry.set_password(&session.token)) {
-                            // No stored session: keep the account as it was and tell the user instead of a silent return to the login
-                            return Err(format!("Anmeldung nicht gespeichert: {e}"));
-                        }
-                        let account = session.user.email.to_lowercase();
-                        if config.account.as_ref().is_some_and(|a| *a != account) {
-                            // Another account: the setup asks again, suggesting a folder next to the old one
-                            let parent = config.folder.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| app.path().home_dir().unwrap_or_default());
-                            config.folder = Some(parent.join(format!("Music Hub ({account})")));
-                            config.excluded.clear();
-                            config.ready = false;
-                        }
-                        config.account = Some(account);
-                        config.email = Some(session.user.email);
-                        Ok(())
+                    let shared = app.state::<Shared>();
+                    let home = app.path().home_dir().unwrap_or_default();
+                    let mut config = shared.config.lock().unwrap();
+                    let saved = config.sign_in(session, &home, &config_file(&app), |credential| {
+                        keyring(&server).and_then(|entry| entry.set_password(credential)).map_err(|e| e.to_string())
                     });
+                    if saved.is_ok() {
+                        shared.status.lock().unwrap().logged_out();
+                    }
+                    drop(config);
                     if let Err(e) = saved {
-                        let _ = app.emit("login-failed", e);
+                        let _ = app.emit("login-failed", format!("Anmeldung nicht gespeichert: {e}"));
+                    } else {
+                        kick(&shared);
                     }
                     return;
                 }
@@ -444,9 +392,9 @@ fn sync_project(app: AppHandle, shared: State<Shared>, id: String, sync: bool) {
 
 // The hub of the current session, for commands outside the sync round
 fn hub(shared: &Shared) -> Result<HttpHub, String> {
-    let server = shared.config.lock().unwrap().server();
-    let token = token(&server).ok_or("Nicht angemeldet")?;
-    Ok(HttpHub::new(&server, &token))
+    let config = shared.config.lock().unwrap();
+    let token = token(&config).ok_or("Nicht angemeldet")?;
+    Ok(HttpHub::new(&config.server(), &token))
 }
 
 // Projects to choose from during the setup, before the first round; off the main thread, a slow hub must not freeze the popover
@@ -493,7 +441,7 @@ fn open_hub(app: AppHandle, shared: State<Shared>, path: Option<String>) {
 fn logout(app: AppHandle, shared: State<Shared>) {
     update_config(&app, &shared, |config| {
         let server = config.server();
-        let token = token(&server);
+        let token = token(config);
         if let Ok(entry) = keyring(&server) {
             let _ = entry.delete_credential();
         }
@@ -504,18 +452,14 @@ fn logout(app: AppHandle, shared: State<Shared>) {
             });
         }
         config.email = None;
+        shared.status.lock().unwrap().logged_out();
     });
 }
 
-// Downloads and installs the waiting release, then starts the new version
 #[tauri::command]
 fn install_update(app: AppHandle, shared: State<Shared>) {
-    let Some(update) = shared.update.lock().unwrap().clone() else { return };
-    set_status(&app, |st| st.update = Some(UpdateInfo { version: update.version.clone(), installing: true, error: None }));
-    thread::spawn(move || match tauri::async_runtime::block_on(update.download_and_install(|_, _| {}, || {})) {
-        Ok(()) => app.restart(),
-        Err(e) => set_status(&app, |st| st.update = Some(UpdateInfo { version: update.version.clone(), installing: false, error: Some(e.to_string()) })),
-    });
+    set_status(&app, Status::request_install);
+    kick(&shared);
 }
 
 #[tauri::command]
@@ -573,7 +517,7 @@ pub fn run() {
             if let Ok(old) = keyring::Entry::new(KEYRING_SERVICE, "session") {
                 let _ = old.delete_credential();
             }
-            let first_run = !config.ready || token(&config.server()).is_none();
+            let first_run = !config.ready || token(&config).is_none();
             app.manage(Shared { config: Mutex::new(config), status: Mutex::new(Status::default()), kick: kick_tx, update: Mutex::new(None) });
 
             // A template icon follows the menu bar's colours on macOS; elsewhere the light wave suits dark panels

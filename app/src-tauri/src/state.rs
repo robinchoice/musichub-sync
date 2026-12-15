@@ -1,0 +1,220 @@
+use std::path::{Path, PathBuf};
+
+use musichub_sync_core::layout::file_of;
+use musichub_sync_core::login::Session;
+use musichub_sync_core::remote;
+use musichub_sync_core::run::{Problem, Progress};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    server: Option<String>,
+    pub folder: Option<PathBuf>,
+    pub email: Option<String>,
+    // Whose folder it is; stays after a logout, so another account gets a folder of its own
+    pub account: Option<String>,
+    pub excluded: Vec<String>,
+    pub paused: bool,
+    // Set once the user went through the setup
+    pub ready: bool,
+}
+
+impl Config {
+    pub fn save(&self, file: &Path) -> std::io::Result<()> {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(tmp, file)
+    }
+
+    // Only the keyring holds the token. A session without a matching account requires a fresh login.
+    pub fn verified_token(&self, credential: &str) -> Option<String> {
+        let (account, token): (String, String) = serde_json::from_str(credential).ok()?;
+        (self.account.as_ref()? == &account && self.email.as_ref()?.to_lowercase() == account).then_some(token)
+    }
+
+    pub fn sign_in(&mut self, session: Session, home: &Path, file: &Path, store: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+        let mut next = self.clone();
+        let account = session.user.email.to_lowercase();
+        if self.account.as_ref() != Some(&account) {
+            if self.account.is_some() || self.folder.is_some() {
+                let parent = self.folder.as_deref().and_then(Path::parent).unwrap_or(home);
+                next.folder = Some(parent.join(format!("Music Hub ({account})")));
+            }
+            next.excluded.clear();
+            next.ready = false;
+        }
+        let credential = serde_json::to_string(&(&account, &session.token)).unwrap();
+        next.account = Some(account);
+        next.email = Some(session.user.email);
+        next.save(file).map_err(|e| e.to_string())?;
+        store(&credential)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn server(&self) -> String {
+        self.server.clone().unwrap_or_else(|| std::env::var("MUSICHUB_URL").unwrap_or_else(|_| "https://hub.pleasance.org".into()))
+    }
+}
+
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInfo {
+    pub id: String,
+    pub name: String,
+    pub tracks: usize,
+    pub bytes: u64,
+}
+
+impl From<&remote::Project> for ProjectInfo {
+    fn from(p: &remote::Project) -> Self {
+        ProjectInfo {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            tracks: p.tracks.len(),
+            bytes: p.tracks.iter().map(|t| t.versions.iter().map(|v| v.file_size).sum::<u64>() + t.stems.iter().map(|s| s.file_size).sum::<u64>()).sum(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    // Ignore late progress and results from a session that already ended.
+    #[serde(skip)]
+    pub generation: u64,
+    // login | setup | synced | syncing | paused | offline | error
+    pub state: String,
+    pub message: Option<String>,
+    pub last_sync: Option<u64>,
+    pub busy: usize,
+    // The up- or download under way
+    pub transfer: Option<TransferInfo>,
+    pub problems: Vec<Problem>,
+    pub projects: Vec<ProjectInfo>,
+    pub update: Option<UpdateInfo>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub version: String,
+    pub installing: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferInfo {
+    pub name: String,
+    pub upload: bool,
+    // None when the size isn't known
+    pub percent: Option<u64>,
+    pub total: u64,
+    pub file: usize,
+    pub files: usize,
+}
+
+impl From<&Progress> for TransferInfo {
+    fn from(p: &Progress) -> Self {
+        let percent = (p.total > 0).then(|| (p.done * 100 / p.total).min(100));
+        TransferInfo { name: file_of(&p.path).to_string(), upload: p.upload, percent, total: p.total, file: p.file, files: p.files }
+    }
+}
+
+impl Status {
+    pub fn logged_out(&mut self) {
+        *self = Self { generation: self.generation + 1, state: "login".into(), update: self.update.take(), ..Self::default() };
+    }
+
+    pub fn from_round(&mut self, generation: u64, apply: impl FnOnce(&mut Self)) {
+        if self.generation == generation {
+            apply(self);
+        }
+    }
+
+    pub fn installing(&self) -> bool {
+        self.update.as_ref().is_some_and(|u| u.installing)
+    }
+
+    pub fn request_install(&mut self) {
+        if let Some(update) = &mut self.update {
+            update.error = None;
+            update.installing = true;
+        }
+    }
+
+    pub fn install_failed(&mut self, error: String) {
+        if let Some(update) = self.update.as_mut().filter(|u| u.installing) {
+            update.installing = false;
+            update.error = Some(error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use musichub_sync_core::login::User;
+
+    fn session(email: &str) -> Session {
+        Session { user: User { name: String::new(), email: email.into() }, token: "test-session".into() }
+    }
+
+    #[test]
+    fn regression_restart_never_pairs_a_new_session_with_the_previous_folder() {
+        let dir = std::env::temp_dir().join(format!("sync-config-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.json");
+        let mut config = Config {
+            account: Some("a@example.org".into()), email: Some("a@example.org".into()), ready: true,
+            folder: Some(dir.join("A")), excluded: vec!["a".into()], ..Config::default()
+        };
+        config.save(&file).unwrap();
+        let old: Config = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(config.sign_in(session("B@example.org"), &dir, &file.join("bad"), |_| panic!("unexpected write")).is_err());
+        assert!(config == old);
+        let mut stored = String::new();
+        config.sign_in(session("B@example.org"), &dir, &file, |value| {
+            stored = value.into();
+            Ok(())
+        }).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(!saved.contains("test-session"));
+        let mut restarted: Config = serde_json::from_str(&saved).unwrap();
+        assert!(!restarted.ready && restarted.excluded.is_empty());
+        assert_ne!(restarted.folder, old.folder);
+        assert!(old.verified_token(&stored).is_none());
+        assert!(restarted.verified_token("unbound").is_none());
+        assert_eq!(restarted.verified_token(&stored).as_deref(), Some("test-session"));
+        restarted.email = None;
+        assert!(restarted.verified_token(&stored).is_none());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn regression_offline_after_account_switch_exposes_no_previous_project_or_problem() {
+        let mut status = Status {
+            projects: vec![ProjectInfo::default()],
+            problems: vec![Problem { path: "old.wav".into(), message: "old".into() }],
+            last_sync: Some(1), busy: 1,
+            update: Some(UpdateInfo { version: "2".into(), installing: false, error: None }),
+            ..Status::default()
+        };
+        status.request_install();
+        let generation = status.generation;
+        status.logged_out();
+        status.from_round(generation, |s| s.projects.push(ProjectInfo::default()));
+        status.state = "offline".into();
+        assert!(status.projects.is_empty() && status.problems.is_empty());
+        assert!(status.last_sync.is_none() && status.busy == 0);
+        assert!(status.installing());
+        status.install_failed("disk".into());
+        assert!(!status.installing());
+    }
+}
