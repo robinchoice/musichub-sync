@@ -77,6 +77,9 @@
   {:else if status.state === 'offline' || status.state === 'error'}
     <span class="pill" style="background: var(--error)"></span>
     <div><b>{status.state === 'offline' ? 'Keine Verbindung' : 'Fehler'}</b><div class="muted small">{status.message ?? ''}</div></div>
+  {:else if status.state === 'attention'}
+    <span class="pill" style="background: var(--needs)"></span>
+    <b>{document.documentElement.lang === 'en' ? 'Not fully synced' : 'Nicht alles synchron'} ({status.problems.length})</b>
   {:else}
     <span class="pill" style="background: var(--new)"></span>
     <div>
@@ -99,7 +102,7 @@
 
 {#if status.problems.length}
   <div class="sec">Braucht dich</div>
-  <ul class="feed">
+  <ul class="feed problems">
     {#each status.problems as p}
       <li>
         <span class="av" style="background: var(--error)">!</span>
@@ -218,6 +221,10 @@
     flex: 1;
     overflow: auto;
     min-height: 0;
+  }
+  .problems {
+    max-height: 42vh;
+    overflow: auto;
   }
   .feed li {
     display: flex;

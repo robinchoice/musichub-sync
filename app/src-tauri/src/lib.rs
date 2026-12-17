@@ -11,8 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use musichub_sync_core::hub::{Error, HttpHub, Hub};
 use musichub_sync_core::layout::file_of;
 use musichub_sync_core::login;
-use musichub_sync_core::plan::SkipReason;
-use musichub_sync_core::run::{Problem, Syncer};
+use musichub_sync_core::run::Syncer;
 
 mod state;
 use state::{Config, ProjectInfo, Status, UpdateInfo};
@@ -87,6 +86,7 @@ fn update_tray(app: &AppHandle, status: &Status) {
     if let Some(tray) = app.tray_by_id("main") {
         let tooltip = match status.state.as_str() {
             "synced" => "Music Hub: alles synchron".to_string(),
+            "attention" => format!("Music Hub: braucht dich ({})", status.problems.len()),
             "syncing" => match &status.transfer {
                 Some(t) => {
                     let what = if t.upload { "lädt hoch" } else { "lädt herunter" };
@@ -178,26 +178,7 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
                 match result {
                     Ok(report) => {
                         notify(&app, &report.uploaded, &report.downloaded);
-                        let mut problems = report.problems;
-                        problems.extend(report.skipped.iter().filter_map(|(path, reason)| {
-                            let message = match reason {
-                                SkipReason::NoUploadRights => "Keine Upload-Rechte in diesem Projekt, die Datei bleibt lokal",
-                                SkipReason::Collision => "Mehrere Namen passen zu diesem Pfad, er bleibt außen vor",
-                                SkipReason::Unreadable => "Lokale Kopie nicht lesbar, die Datei im Hub bleibt erhalten",
-                                SkipReason::LocalOnly => "Deine Fassung, bleibt lokal",
-                                SkipReason::Unplaced if !path.contains('/') => "Liegt in keinem Projektordner, leg die Datei in einen, dann geht sie hoch",
-                                _ => return None,
-                            };
-                            Some(Problem { path: path.clone(), message: message.into() })
-                        }));
-                        round_status(&app, generation, |st| {
-                            st.state = if report.busy > 0 { "syncing".into() } else { "synced".into() };
-                            st.message = None;
-                            st.last_sync = Some(now());
-                            st.busy = report.busy;
-                            st.problems = problems;
-                            st.projects = projects;
-                        });
+                        round_status(&app, generation, |st| st.finish_round(report, projects, now()));
                     }
                     Err(Error::Unauthorized) => {
                         let current = shared.config.lock().unwrap();

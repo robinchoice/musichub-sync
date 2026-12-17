@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use musichub_sync_core::layout::file_of;
+use musichub_sync_core::layout::{file_of, folder_of, STEMS, VERSIONS};
 use musichub_sync_core::login::Session;
+use musichub_sync_core::plan::SkipReason;
 use musichub_sync_core::remote;
-use musichub_sync_core::run::{Problem, Progress};
+use musichub_sync_core::run::{Problem, Progress, Report};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -87,7 +88,7 @@ pub struct Status {
     // Ignore late progress and results from a session that already ended.
     #[serde(skip)]
     pub generation: u64,
-    // login | setup | synced | syncing | paused | offline | error
+    // login | setup | synced | syncing | attention | paused | offline | error
     pub state: String,
     pub message: Option<String>,
     pub last_sync: Option<u64>,
@@ -127,6 +128,37 @@ impl From<&Progress> for TransferInfo {
 }
 
 impl Status {
+    pub fn finish_round(&mut self, report: Report, projects: Vec<ProjectInfo>, now: u64) {
+        let mut problems = report.problems;
+        problems.extend(report.skipped.iter().filter_map(|(path, reason)| {
+            let message = match reason {
+                SkipReason::NoUploadRights => "Keine Upload-Rechte in diesem Projekt, die Datei bleibt lokal",
+                SkipReason::Collision => "Mehrere Namen passen zu diesem Pfad, er bleibt außen vor",
+                SkipReason::Unreadable => "Lokale Kopie nicht lesbar, die Datei im Hub bleibt erhalten",
+                SkipReason::LocalOnly => "Deine Fassung, bleibt lokal",
+                SkipReason::Unplaced if !path.contains('/') => "Liegt in keinem Projektordner, leg die Datei in einen, dann geht sie hoch",
+                SkipReason::Unplaced => {
+                    let track = folder_of(folder_of(path));
+                    return Some(Problem { path: path.clone(), message: format!("→ {track}/{STEMS}/ · {track}/{VERSIONS}/") });
+                }
+                SkipReason::NotAudio | SkipReason::Busy => return None,
+            };
+            Some(Problem { path: path.clone(), message: message.into() })
+        }));
+        self.state = if report.busy > 0 {
+            "syncing"
+        } else if problems.is_empty() {
+            "synced"
+        } else {
+            "attention"
+        }.into();
+        self.message = None;
+        self.last_sync = Some(now);
+        self.busy = report.busy;
+        self.problems = problems;
+        self.projects = projects;
+    }
+
     pub fn logged_out(&mut self) {
         *self = Self { generation: self.generation + 1, state: "login".into(), update: self.update.take(), ..Self::default() };
     }
@@ -160,6 +192,26 @@ impl Status {
 mod tests {
     use super::*;
     use musichub_sync_core::login::User;
+
+    #[test]
+    fn regression_skipped_wavs_and_failed_uploads_never_show_all_synced() {
+        let mut status = Status::default();
+        let path = "Band/Song/Bounces/Bass.wav".to_string();
+        let skipped = vec![(path.clone(), SkipReason::Unplaced)];
+        status.finish_round(Report { skipped, ..Report::default() }, vec![], 1);
+        assert_eq!(status.state, "attention");
+        assert_eq!(status.problems[0].path, path);
+        assert!(status.problems[0].message.contains("Band/Song/Stems/"));
+
+        let problems = vec![Problem { path, message: "Upload failed".into() }];
+        status.finish_round(Report { problems, ..Report::default() }, vec![], 2);
+        assert_eq!(status.state, "attention");
+
+        let skipped = vec![("notes.txt".into(), SkipReason::NotAudio)];
+        status.finish_round(Report { skipped, ..Report::default() }, vec![], 3);
+        assert_eq!(status.state, "synced");
+        assert!(status.problems.is_empty());
+    }
 
     fn session(email: &str) -> Session {
         Session { user: User { name: String::new(), email: email.into() }, token: "test-session".into() }
