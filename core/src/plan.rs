@@ -81,8 +81,8 @@ pub enum Action {
     Recase(HashMap<String, String>),
     // Fetch the hub's file to `path`, replacing what's there
     Download { path: String, kind: Kind, remote_id: String },
-    // The file on disk already is the hub's file; only the index learns about it
-    Remember { path: String, kind: Kind, remote_id: String },
+    // The file on disk already is the hub's file; only the index learns about it, with the hash the scan found
+    Remember { path: String, kind: Kind, remote_id: String, sha256: Option<String> },
     // The hub renamed it (new label); the local file follows
     MoveLocal { from: String, to: String },
     UploadVersion { path: String, track: TrackRef, label: Option<String>, parent_version_id: Option<String> },
@@ -343,7 +343,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
                     if hub_changed(e) {
                         actions.push(Action::Download { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into() });
                     } else if !same {
-                        actions.push(Action::Remember { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into() });
+                        actions.push(Action::Remember { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into(), sha256: d.sha256.clone() });
                     }
                 } else if !settled(d) {
                     actions.push(Action::Skip { path: path.clone(), reason: SkipReason::Busy });
@@ -372,7 +372,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
                     done_index.insert(&e.path);
                 }
                 if d.sha256.is_some() && d.sha256.as_deref() == x.sha256 {
-                    actions.push(Action::Remember { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into() });
+                    actions.push(Action::Remember { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into(), sha256: d.sha256.clone() });
                 } else if old.is_some_and(|e| e.unchanged(d) && !remote_path.contains_key(e.remote_id.as_str())) {
                     // The hub's former file here, gone from the hub and untouched locally: the new one replaces it
                     actions.push(Action::Download { path: path.clone(), kind: x.kind, remote_id: x.remote_id.into() });

@@ -665,6 +665,20 @@ fn an_excluded_project_is_left_alone() {
 }
 
 #[test]
+fn regression_an_excluded_project_renamed_in_the_hub_keeps_its_local_files() {
+    let mut s = setup(FakeHub::new());
+    s.round();
+    s.syncer.hub.state.borrow_mut().projects[0].name = "Tiefgang 2024".into();
+    let report = s.syncer.run(&["p1".into()], later(), || false, |_| {}).unwrap();
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert_eq!(s.read(V1), b"mix one");
+    assert_eq!(s.read(DRUMS), b"drums");
+    s.round();
+    assert_eq!(s.read("Tiefgang 2024/Nachtbus/Versionen/v1 Rough Mix.wav"), b"mix one");
+    assert!(!s.exists(V1));
+}
+
+#[test]
 fn every_transfer_reports_its_progress_from_zero_to_its_size() {
     let mut s = setup(FakeHub::new());
     let seen = RefCell::new(vec![]);

@@ -79,8 +79,8 @@ fn nothing_changed_nothing_to_do() {
 fn files_already_there_are_only_remembered() {
     let disk = vec![file(V1, 100, OLD, Some("hash-v1")), file(DRUMS, 50, OLD, Some("drums-1"))];
     let actions = plan(&hub(), &[], &disk, NOW);
-    assert!(actions.contains(&Action::Remember { path: V1.into(), kind: Kind::Version, remote_id: "v1".into() }));
-    assert!(actions.contains(&Action::Remember { path: DRUMS.into(), kind: Kind::Stem, remote_id: "s1".into() }));
+    assert!(actions.contains(&Action::Remember { path: V1.into(), kind: Kind::Version, remote_id: "v1".into(), sha256: Some("hash-v1".into()) }));
+    assert!(actions.contains(&Action::Remember { path: DRUMS.into(), kind: Kind::Stem, remote_id: "s1".into(), sha256: Some("drums-1".into()) }));
 }
 
 #[test]
@@ -150,8 +150,8 @@ fn regression_a_file_touched_without_new_content_does_not_go_up_again() {
     assert_eq!(
         plan(&hub(), &index, &disk, NOW),
         vec![
-            Action::Remember { path: DRUMS.into(), kind: Kind::Stem, remote_id: "s1".into() },
-            Action::Remember { path: V1.into(), kind: Kind::Version, remote_id: "v1".into() },
+            Action::Remember { path: DRUMS.into(), kind: Kind::Stem, remote_id: "s1".into(), sha256: Some("drums-1".into()) },
+            Action::Remember { path: V1.into(), kind: Kind::Version, remote_id: "v1".into(), sha256: Some("hash-v1".into()) },
         ]
     );
 }

@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -252,8 +252,19 @@ impl Hub for HttpHub {
         };
         let url: Url = parse(self.get(&path)?)?;
         let response = checked(self.agent.get(&url.url).call())?;
+        let mut body = counting(response.into_reader(), progress);
         let mut out = File::create(to)?;
-        io::copy(&mut counting(response.into_reader(), progress), &mut out)?;
+        // A body that breaks off is a lost connection that ends the round, not a problem of this one file
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Network(e.to_string())),
+            };
+            out.write_all(&buf[..n])?;
+        }
         out.sync_all()?;
         Ok(())
     }
@@ -313,5 +324,26 @@ mod tests {
     fn regression_a_rate_limit_ends_the_round_instead_of_failing_every_file() {
         let response = ureq::Response::new(429, "Too Many Requests", "").unwrap();
         assert!(matches!(checked(Err(ureq::Error::Status(429, response))), Err(Error::Network(_))));
+    }
+
+    #[test]
+    fn regression_a_connection_lost_mid_download_ends_the_round() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!(r#"{{"url":"{server}/file"}}"#);
+        std::thread::spawn(move || {
+            let answers = [
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{url}", url.len()),
+                "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nonly a part".to_string(),
+            ];
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let result = HttpHub::new(&server, "token").download(Kind::Version, "v1", &dir.path().join("v1.wav"), &|_| {});
+        assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
     }
 }

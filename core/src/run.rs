@@ -75,15 +75,29 @@ impl<H: Hub> Syncer<H> {
             self.state = Some(state);
         }
         let Some(full) = self.state.clone() else { return Err(Error::Network("Kein Stand vom Hub".into())) };
+        let mut entries: Vec<IndexEntry> = index::load(&self.index_file, &self.hub.origin(), &self.account, &self.root)?;
         // Folders compare without case, like the file systems of macOS and Windows
-        let excluded_dirs: Vec<String> = full.projects.iter().filter(|p| excluded.contains(&p.id)).map(|p| safe_name(&p.name).to_lowercase()).collect();
+        let mut excluded_dirs: Vec<String> = full.projects.iter().filter(|p| excluded.contains(&p.id)).map(|p| safe_name(&p.name).to_lowercase()).collect();
+        // An excluded project renamed in the hub keeps its files under the old name; that folder stays out too
+        let excluded_ids: HashSet<&str> = full
+            .projects
+            .iter()
+            .filter(|p| excluded.contains(&p.id))
+            .flat_map(|p| &p.tracks)
+            .flat_map(|t| t.versions.iter().map(|v| v.id.as_str()).chain(t.stems.iter().map(|s| s.id.as_str())))
+            .collect();
+        for e in entries.iter().filter(|e| excluded_ids.contains(e.remote_id.as_str())) {
+            let dir = e.path.split('/').next().unwrap_or_default().to_lowercase();
+            if !excluded_dirs.contains(&dir) {
+                excluded_dirs.push(dir);
+            }
+        }
         let outside = |path: &str| excluded_dirs.iter().any(|d| path.split('/').next().is_some_and(|first| first.to_lowercase() == *d));
         // A project sharing its folder with an excluded one stays out as well, else it would write into that folder
         let (shadowed, projects): (Vec<_>, Vec<_>) =
             full.projects.into_iter().filter(|p| !excluded.contains(&p.id)).partition(|p| excluded_dirs.contains(&safe_name(&p.name).to_lowercase()));
         let remote = remote::State { projects };
 
-        let mut entries: Vec<IndexEntry> = index::load(&self.index_file, &self.hub.origin(), &self.account, &self.root)?;
         // A synced folder gone (a drive not mounted, a folder moved) would look like every file deleted here
         if !entries.is_empty() && !self.root.exists() {
             return Err(Error::Io(io::Error::new(io::ErrorKind::NotFound, format!("Der Ordner {} fehlt, ist das Laufwerk verbunden?", self.root.display()))));
@@ -370,10 +384,7 @@ impl<H: Hub> Run<'_, H> {
                 Ok(())
             }
             Action::Download { path, kind, remote_id } => self.download(&path, kind, &remote_id),
-            Action::Remember { path, kind, remote_id } => {
-                let sha = scan::sha256(&self.abs(&path)?)?;
-                self.remember(&path, kind, &remote_id, Some(sha))
-            }
+            Action::Remember { path, kind, remote_id, sha256 } => self.remember(&path, kind, &remote_id, sha256),
             Action::MoveLocal { from, to } => {
                 let entry = self.entries.iter().find(|e| e.path == from).cloned();
                 self.rename(&from, &to)?;
