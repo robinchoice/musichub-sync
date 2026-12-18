@@ -391,11 +391,6 @@ fn activity(shared: State<Shared>) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-fn sync_now(shared: State<Shared>) {
-    kick(&shared);
-}
-
-#[tauri::command]
 fn open_folder(app: AppHandle, shared: State<Shared>, path: Option<String>) {
     let folder = shared.config.lock().unwrap().folder.clone().unwrap_or_else(|| default_folder(&app));
     // Not created here: an empty folder in place of a moved or unmounted one would look like every file deleted
@@ -481,7 +476,6 @@ pub fn run() {
             sync_project,
             projects,
             activity,
-            sync_now,
             open_folder,
             open_hub,
             logout,

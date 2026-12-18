@@ -87,7 +87,7 @@ pub enum Action {
     MoveLocal { from: String, to: String },
     UploadVersion { path: String, track: TrackRef, label: Option<String>, parent_version_id: Option<String> },
     UploadStem { path: String, track: TrackRef, name: String },
-    ReplaceStem { path: String, stem_id: String },
+    ReplaceStem { path: String, track_id: String, stem_id: String },
     // The version file was renamed locally: its label changes in the hub
     Relabel { from: String, to: String, version_id: String, label: Option<String> },
     // Deleted locally: into the hub's trash
@@ -102,6 +102,7 @@ pub enum Action {
 struct Expected<'a> {
     kind: Kind,
     remote_id: &'a str,
+    track_id: &'a str,
     size: u64,
     sha256: Option<&'a str>,
 }
@@ -188,7 +189,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
                     continue;
                 }
                 remote_path.insert(&v.id, path.clone());
-                expected.insert(path, Expected { kind: Kind::Version, remote_id: &v.id, size: v.file_size, sha256: v.sha256.as_deref() });
+                expected.insert(path, Expected { kind: Kind::Version, remote_id: &v.id, track_id: &track.id, size: v.file_size, sha256: v.sha256.as_deref() });
             }
             for s in &track.stems {
                 let path = resolve(&join(&[&project_dir, &track_dir, STEMS, &stem_file(s)]));
@@ -197,7 +198,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
                     continue;
                 }
                 remote_path.insert(&s.id, path.clone());
-                expected.insert(path, Expected { kind: Kind::Stem, remote_id: &s.id, size: s.file_size, sha256: s.sha256.as_deref() });
+                expected.insert(path, Expected { kind: Kind::Stem, remote_id: &s.id, track_id: &track.id, size: s.file_size, sha256: s.sha256.as_deref() });
             }
         }
     }
@@ -356,11 +357,11 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
                     actions.push(match x.kind {
                         Kind::Version => Action::UploadVersion {
                             path: path.clone(),
-                            track: TrackRef::Existing(track_of(remote, x.remote_id).into()),
+                            track: TrackRef::Existing(x.track_id.into()),
                             label: parse_version_file(file_of(path)).map(|(_, l)| l).filter(|l| !l.is_empty()),
                             parent_version_id: Some(x.remote_id.into()),
                         },
-                        Kind::Stem => Action::ReplaceStem { path: path.clone(), stem_id: x.remote_id.into() },
+                        Kind::Stem => Action::ReplaceStem { path: path.clone(), track_id: x.track_id.into(), stem_id: x.remote_id.into() },
                     });
                 }
             }
@@ -421,15 +422,6 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
 
     // Index entries whose file is gone on both sides need no action; the caller drops what the plan doesn't mention
     actions
-}
-
-fn track_of<'a>(remote: &'a remote::State, version_id: &str) -> &'a str {
-    remote
-        .projects
-        .iter()
-        .flat_map(|p| &p.tracks)
-        .find(|t| t.versions.iter().any(|v| v.id == version_id))
-        .map_or("", |t| t.id.as_str())
 }
 
 // The hub's projects and their tracks by folder name. Without case, like the collisions: "mix" is the folder of

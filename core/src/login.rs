@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::hub::{api_base, error_message, Error, Result};
+use crate::hub::{api_base, error_message, parse, Error, Result};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,12 +45,7 @@ fn error(e: ureq::Error) -> Error {
 }
 
 pub fn start(server: &str) -> Result<DeviceCode> {
-    agent()
-        .post(&api(server, "/auth/device"))
-        .send_json(json!({ "client": "Music Hub Sync" }))
-        .map_err(error)?
-        .into_json()
-        .map_err(|e| Error::Network(e.to_string()))
+    parse(agent().post(&api(server, "/auth/device")).send_json(json!({ "client": "Music Hub Sync" })).map_err(error)?)
 }
 
 // Ok(None) while the user hasn't confirmed yet
@@ -62,5 +57,5 @@ pub fn poll(server: &str, code: &DeviceCode) -> Result<Option<Session>> {
     if response.status() == 202 {
         return Ok(None);
     }
-    response.into_json().map(Some).map_err(|e| Error::Network(e.to_string()))
+    parse(response).map(Some)
 }

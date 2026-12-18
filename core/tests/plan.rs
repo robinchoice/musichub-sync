@@ -160,7 +160,7 @@ fn regression_a_file_touched_without_new_content_does_not_go_up_again() {
 fn saving_over_a_stem_gives_it_a_new_file() {
     let (index, mut disk) = synced();
     disk[1] = file(DRUMS, 40, OLD + 60, Some("drums-cut"));
-    assert_eq!(plan(&hub(), &index, &disk, NOW), vec![Action::ReplaceStem { path: DRUMS.into(), stem_id: "s1".into() }]);
+    assert_eq!(plan(&hub(), &index, &disk, NOW), vec![Action::ReplaceStem { path: DRUMS.into(), track_id: "t1".into(), stem_id: "s1".into() }]);
 }
 
 #[test]

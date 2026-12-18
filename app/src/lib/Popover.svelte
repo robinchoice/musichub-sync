@@ -79,7 +79,7 @@
     <div><b>{status.state === 'offline' ? 'Keine Verbindung' : 'Fehler'}</b><div class="muted small">{status.message ?? ''}</div></div>
   {:else if status.state === 'attention'}
     <span class="pill" style="background: var(--needs)"></span>
-    <b>{document.documentElement.lang === 'en' ? 'Not fully synced' : 'Nicht alles synchron'} ({status.problems.length})</b>
+    <b>Nicht alles synchron ({status.problems.length})</b>
   {:else}
     <span class="pill" style="background: var(--new)"></span>
     <div>

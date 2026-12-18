@@ -293,10 +293,6 @@ impl<H: Hub> Run<'_, H> {
         Ok((sent, sha))
     }
 
-    fn track_of_stem(&self, stem_id: &str) -> Option<String> {
-        self.remote.projects.iter().flat_map(|p| &p.tracks).find(|t| t.stems.iter().any(|s| s.id == stem_id)).map(|t| t.id.clone())
-    }
-
     fn download(&mut self, path: &str, kind: Kind, remote_id: &str) -> Result<()> {
         let target = self.abs(path)?;
         fs::create_dir_all(target.parent().unwrap())?;
@@ -407,8 +403,7 @@ impl<H: Hub> Run<'_, H> {
                 let to = format!("{}/{}", folder_of(&path), stem_file(&stem));
                 self.place_upload(&path, to, Kind::Stem, &stem.id, sha)
             }
-            Action::ReplaceStem { path, stem_id } => {
-                let track_id = self.track_of_stem(&stem_id).unwrap_or_default();
+            Action::ReplaceStem { path, track_id, stem_id } => {
                 match self.upload(&path, |hub, file, sha, progress| hub.replace_stem(&track_id, &stem_id, file, sha, progress)) {
                     Ok((_, sha)) => {
                         self.remember(&path, Kind::Stem, &stem_id, Some(sha))?;

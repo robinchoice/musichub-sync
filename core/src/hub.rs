@@ -216,7 +216,7 @@ fn checked(result: std::result::Result<ureq::Response, ureq::Error>) -> Result<u
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(response: ureq::Response) -> Result<T> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(response: ureq::Response) -> Result<T> {
     response.into_json().map_err(|e| Error::Network(e.to_string()))
 }
 
