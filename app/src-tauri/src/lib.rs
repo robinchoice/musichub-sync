@@ -414,6 +414,21 @@ fn unlink_song(app: AppHandle, shared: State<Shared>, track_id: String) -> Resul
     Ok(())
 }
 
+fn archive_error(error: Error) -> String {
+    match error {
+        Error::Unauthorized => "Bitte erneut anmelden / Please sign in again".into(),
+        Error::Forbidden => "Keine Upload-Rechte / Upload denied".into(),
+        Error::Full(_) => "Hub-Speicher voll / Hub storage full".into(),
+        Error::Conflict(_) => "ZIP-Teile fehlen oder sind ungültig / Missing or invalid ZIP parts".into(),
+        Error::Http(429, _) => "Tageslimit für Uploads erreicht / Daily upload limit reached".into(),
+        Error::Http(404, _) => "Upload nicht verfügbar oder abgelaufen / Upload unavailable or expired".into(),
+        Error::Http(status, _) => format!("Hub-Fehler / Hub error (HTTP {status})"),
+        Error::Network(_) => "ZIP-Übertragung fehlgeschlagen / ZIP transfer failed".into(),
+        Error::UnconfirmedArchive => "Keine Bestätigung vom Hub. Projekt vor erneutem Versuch prüfen / No confirmation from the hub. Check the project before retrying".into(),
+        Error::Io(e) => e.to_string(),
+    }
+}
+
 #[tauri::command(async)]
 fn share_song(app: AppHandle, shared: State<Shared>, song: Song) -> Result<String, String> {
     let _guard = shared.sharing.try_lock().map_err(|_| "Upload läuft / Upload in progress")?;
@@ -422,16 +437,24 @@ fn share_song(app: AppHandle, shared: State<Shared>, song: Song) -> Result<Strin
         return Err("Unbekannter Song / Unknown song".into());
     }
     song.validate(&[], config.folder.as_deref()).map_err(|e| e.to_string())?;
-    let hub = HttpHub::new(&config.server(), &token(&config).ok_or("Nicht angemeldet")?);
+    let hub = HttpHub::new(&config.server(), &token(&config).ok_or("Nicht angemeldet / Not signed in")?);
     let state = hub.state().map_err(|e| e.to_string())?.unwrap_or_default();
     if !song.track(&state).map_err(|e| e.to_string())?.0.can_upload {
         return Err("Keine Upload-Rechte / Upload denied".into());
     }
     song.index(&index_dir(&app), &hub.origin(), config.account.as_deref().unwrap_or_default()).map_err(|e| e.to_string())?;
-    let (name, file) = snapshot::archive(&song.folder).map_err(|e| e.to_string())?;
+    let (name, file) = snapshot::archive(&song.folder).map_err(|e| match e.kind() {
+        std::io::ErrorKind::StorageFull => "Zu wenig Platz für das ZIP / Not enough space for the ZIP".to_string(),
+        _ => e.to_string(),
+    })?;
     if *shared.config.lock().unwrap() != config { return Err("Einstellungen geändert / Settings changed".into()); }
-    hub.share(&song, &name, file).map_err(|e| e.to_string())?;
-    Ok(name)
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let result = hub.share(&song, &name, file);
+    if size <= snapshot::SINGLE_UPLOAD_LIMIT {
+        return result.map(|_| name).map_err(|e| e.to_string());
+    }
+    result.map_err(archive_error)?;
+    Ok(format!("{name} · {:.0} MiB", size as f64 / 1048576.0))
 }
 
 // One project in or out; changed under the lock, so quick clicks never undo each other

@@ -89,7 +89,7 @@
       <button class="btn" onclick={() => invoke('open_folder', { path: song.trackId })}>{t('Öffnen', 'Open')}</button>
       <button class="btn" disabled={busy} onclick={() => run(() => invoke('unlink_song', { trackId: song.trackId }))}>{t('Trennen', 'Unlink')}</button>
       {#if confirm === song.trackId}
-        <p>{t('Logic schließen und Medien im Paket sichern. Das ZIP enthält das gesamte .logicx-Paket inklusive Aufnahmen. Externe Medien fehlen. Maximal 500 MiB als ZIP, abhängig vom freien Hub-Speicher. Temporär ist Platz für eine Kopie nötig.', 'Close Logic and consolidate media. The ZIP includes the entire .logicx package including recordings. External media are excluded. ZIP limit 500 MiB, subject to available hub storage. Allow space for a temporary copy.')}</p>
+        <p>{t('Logic schließen und Medien im Paket sichern. Das ZIP enthält das gesamte .logicx-Paket inklusive Aufnahmen. Externe Medien fehlen. Maximal 8 GiB als ZIP, abhängig vom freien Hub-Speicher. Temporär ist Platz für eine Kopie nötig.', 'Close Logic and consolidate media. The ZIP includes the entire .logicx package including recordings. External media are excluded. ZIP limit 8 GiB, subject to available hub storage. Allow space for a temporary copy.')}</p>
         <button class="btn primary" disabled={busy} onclick={() => share(song)}>{t('Geschlossen · ZIP teilen', 'Closed · Share ZIP')}</button>
         <button class="btn" onclick={() => (confirm = null)}>{t('Abbrechen', 'Cancel')}</button>
       {:else}

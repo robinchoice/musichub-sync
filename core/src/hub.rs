@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ pub enum Error {
     // The session is gone: log in again
     Unauthorized,
     Forbidden,
+    UnconfirmedArchive,
     // E.g. a stem of an open track can't be replaced
     Conflict(String),
     // Storage or upload volume used up
@@ -31,6 +32,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Unauthorized => write!(f, "Nicht mehr angemeldet"),
+            Error::UnconfirmedArchive => write!(f, "ZIP-Registrierung nicht bestätigt"),
             Error::Forbidden => write!(f, "Keine Berechtigung"),
             Error::Conflict(m) | Error::Full(m) => write!(f, "{m}"),
             Error::Http(status, m) => write!(f, "Fehler {status}: {m}"),
@@ -129,15 +131,18 @@ impl HttpHub {
         HttpHub {
             base: api_base(server),
             token: token.into(),
-            // A server that connects and then stays silent, or stops taking an upload, must not hold a round forever;
-            // the limits apply per read and write, so uploads and downloads may take as long as they need while bytes flow
-            agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(15))
-                .timeout_read(Duration::from_secs(60))
-                .timeout_write(Duration::from_secs(60))
-                .build(),
+            agent: Self::transport().build(),
             etag: std::sync::Mutex::new(None),
         }
+    }
+
+    fn transport() -> ureq::AgentBuilder {
+        // A server that connects and then stays silent, or stops taking an upload, must not hold a round forever;
+        // the limits apply per read and write, so uploads and downloads may take as long as they need while bytes flow
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(60))
     }
 
     fn request(&self, method: &str, path: &str) -> ureq::Request {
@@ -156,8 +161,17 @@ impl HttpHub {
     }
 
     pub fn share(&self, song: &crate::song::Song, name: &str, file: File) -> Result<()> {
-        let path = format!("/files/project/{}", song.project_id);
         let size = file.metadata()?.len();
+        if size > crate::snapshot::SINGLE_UPLOAD_LIMIT {
+            if size > crate::snapshot::LIMIT {
+                return Err(io::Error::other(crate::snapshot::TOO_LARGE).into());
+            }
+            if !name.ends_with(".logicx.zip") || name.encode_utf16().count() > 255 {
+                return Err(io::Error::other("Ungültiger Logic-ZIP-Name / Invalid Logic ZIP name").into());
+            }
+            return self.share_large(song, name, size, file);
+        }
+        let path = format!("/files/project/{}", song.project_id);
         let mime = "application/zip";
         let upload: UploadUrl = parse(self.send_json("POST", &format!("{path}/upload-url"),
             json!({ "fileName": name, "fileSize": size, "mimeType": mime }))?)?;
@@ -167,6 +181,59 @@ impl HttpHub {
             "originalFileName": name, "mimeType": mime, "fileKey": upload.file_key, "trackId": song.track_id,
         }))?;
         Ok(())
+    }
+
+    fn share_large(&self, song: &crate::song::Song, name: &str, size: u64, mut file: File) -> Result<()> {
+        const PART: u64 = 32 * 1024 * 1024;
+        let agent = Self::transport().redirects(0).https_only(self.base.starts_with("https://")).build();
+        let request = |method: &str, path: &str| {
+            agent.request(method, &format!("{}/files/archives{path}", self.base))
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .set("User-Agent", concat!("MusicHubSync/", env!("CARGO_PKG_VERSION")))
+        };
+        let start = request("POST", "").send_json(json!({
+            "projectId": song.project_id, "trackId": song.track_id, "fileName": name, "fileSize": size,
+        }));
+        let start = archive_response(start, 201)?;
+        let id = start["id"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+            .ok_or_else(|| Error::Network("Invalid archive ID".into()))?;
+        let result = (|| {
+            let count = size.div_ceil(PART);
+            if start["partSize"] != PART || start["partCount"] != count {
+                return Err(Error::Network("Invalid archive part layout".into()));
+            }
+            for number in 1..=count {
+                let offset = (number - 1) * PART;
+                let length = PART.min(size - offset);
+                let put = |file: &mut File| -> Result<_> {
+                    let response = archive_response(request("POST", &format!("/{id}/parts/{number}")).call(), 200)?;
+                    let url = response["uploadUrl"].as_str().ok_or_else(|| Error::Network("Missing upload URL".into()))?;
+                    Ok(agent.put(url).set("Content-Length", &length.to_string()).send(file.take(length)))
+                };
+                let mut response = put(&mut file)?;
+                if matches!(response, Err(ureq::Error::Status(403, _) | ureq::Error::Transport(_))) {
+                    file.seek(SeekFrom::Start(offset))?;
+                    response = put(&mut file)?;
+                }
+                if !matches!(response, Ok(r) if (200..300).contains(&r.status())) {
+                    return Err(Error::Network(format!("Archive part {number} failed")));
+                }
+            }
+            let complete = || archive_response(request("POST", &format!("/{id}/complete")).call(), 200);
+            let confirmation = match complete() {
+                Err(Error::Network(_) | Error::Http(500..=599, _)) => complete(),
+                result => result,
+            };
+            match confirmation {
+                Ok(body) if body["file"]["id"] == id => Ok(()),
+                Ok(_) | Err(Error::Network(_) | Error::Http(500..=599, _)) => Err(Error::UnconfirmedArchive),
+                Err(e) => Err(e),
+            }
+        })();
+        if result.is_err() {
+            let _ = request("DELETE", &format!("/{id}")).call();
+        }
+        result
     }
 
     // Straight to S3 with the presigned URL; size and type are part of the signature
@@ -209,6 +276,17 @@ pub(crate) fn api_base(server: &str) -> String {
 // The `error` the hub sends with a failed request, empty without one
 pub(crate) fn error_message(response: ureq::Response) -> String {
     response.into_json::<serde_json::Value>().ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from)).unwrap_or_default()
+}
+
+fn archive_response(result: std::result::Result<ureq::Response, ureq::Error>, expected: u16) -> Result<serde_json::Value> {
+    if let Err(ureq::Error::Status(429, _)) = result {
+        return Err(Error::Http(429, String::new()));
+    }
+    let response = checked(result)?;
+    if response.status() != expected {
+        return Err(Error::Http(response.status(), "Unexpected archive response".into()));
+    }
+    parse(response)
 }
 
 fn checked(result: std::result::Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {

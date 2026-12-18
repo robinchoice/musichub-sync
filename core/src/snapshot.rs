@@ -6,6 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
+pub const SINGLE_UPLOAD_LIMIT: u64 = 500 * 1024 * 1024;
+pub(crate) const LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+pub(crate) const TOO_LARGE: &str = "ZIP über 8 GiB, kein Upload / ZIP exceeds 8 GiB, no upload";
+
 type Manifest = BTreeMap<String, (bool, u64, SystemTime)>;
 
 fn contents(root: &Path, path: &Path, files: &mut Manifest) -> io::Result<()> {
@@ -48,13 +52,12 @@ pub fn archive(root: &Path) -> io::Result<(String, File)> {
     if !package.is_dir() || !files.iter().any(|(name, (dir, len, _))| !dir && *len > 0 && name.ends_with("/ProjectData")) {
         return Err(io::Error::other("Unvollständiges Logic-Paket / Incomplete Logic package"));
     }
-    const LIMIT: u64 = 500 * 1024 * 1024;
     if files.values().filter(|(dir, _, _)| !dir).map(|(_, size, _)| size).sum::<u64>() >= LIMIT {
-        return Err(io::Error::other("ZIP über 500 MiB, kein Upload / ZIP exceeds 500 MiB, no upload"));
+        return Err(io::Error::other(TOO_LARGE));
     }
     let mut zip = ZipWriter::new(tempfile::tempfile()?);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    for (name, &(dir, _, _)) in &files {
+    for (name, &(dir, size, _)) in &files {
         if dir {
             zip.add_directory(name, options)?;
         } else {
@@ -62,7 +65,7 @@ pub fn archive(root: &Path) -> io::Result<(String, File)> {
             if !path.symlink_metadata()?.is_file() || !path.canonicalize()?.starts_with(package) {
                 return Err(io::Error::other("Invalid project path"));
             }
-            zip.start_file(name, options)?;
+            zip.start_file(name, options.large_file(size >= u32::MAX as u64))?;
             io::copy(&mut File::open(path)?, &mut zip)?;
         }
     }
@@ -73,7 +76,7 @@ pub fn archive(root: &Path) -> io::Result<(String, File)> {
         return Err(io::Error::other("Projekt geändert, bitte schließen / Project changed, please close it"));
     }
     if file.metadata()?.len() > LIMIT {
-        return Err(io::Error::other("ZIP über 500 MiB, kein Upload / ZIP exceeds 500 MiB, no upload"));
+        return Err(io::Error::other(TOO_LARGE));
     }
     file.rewind()?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -84,6 +87,22 @@ pub fn archive(root: &Path) -> io::Result<(String, File)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "writes a 7 GiB temporary ZIP"]
+    fn zip64_preserves_a_large_recording_and_the_following_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let package = root.join("Test.logicx");
+        fs::create_dir(&package).unwrap();
+        let size = 7 * 1024 * 1024 * 1024;
+        File::create(package.join("Audio")).unwrap().set_len(size).unwrap();
+        fs::write(package.join("ProjectData"), b"data").unwrap();
+        let (_, file) = archive(&root).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(zip.by_name("Test.logicx/Audio").unwrap().size(), size);
+        assert_eq!(io::read_to_string(zip.by_name("Test.logicx/ProjectData").unwrap()).unwrap(), "data");
+    }
 
     #[test]
     fn only_the_complete_package_is_in_the_zip() {
@@ -97,8 +116,8 @@ mod tests {
         fs::write(package.join("ProjectData"), b"data").unwrap();
         fs::write(root.join("._Test.logicx"), b"metadata").unwrap();
         let large = File::create(package.join("large")).unwrap();
-        large.set_len(7 * 1024 * 1024 * 1024).unwrap();
-        assert!(archive(&root).unwrap_err().to_string().contains("500 MiB"));
+        large.set_len(LIMIT).unwrap();
+        assert!(archive(&root).unwrap_err().to_string().contains("8 GiB"));
         large.set_len(0).unwrap();
         let (name, file) = archive(&root).unwrap();
         assert_ne!(name, archive(&root).unwrap().0);
