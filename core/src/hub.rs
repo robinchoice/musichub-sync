@@ -155,6 +155,20 @@ impl HttpHub {
         checked(self.request("GET", path).call())
     }
 
+    pub fn share(&self, song: &crate::song::Song, name: &str, file: File) -> Result<()> {
+        let path = format!("/files/project/{}", song.project_id);
+        let size = file.metadata()?.len();
+        let mime = "application/zip";
+        let upload: UploadUrl = parse(self.send_json("POST", &format!("{path}/upload-url"),
+            json!({ "fileName": name, "fileSize": size, "mimeType": mime }))?)?;
+        checked(self.agent.put(&upload.upload_url).set("Content-Type", mime)
+            .set("Content-Length", &size.to_string()).send(file))?;
+        self.send_json("POST", &path, json!({
+            "originalFileName": name, "mimeType": mime, "fileKey": upload.file_key, "trackId": song.track_id,
+        }))?;
+        Ok(())
+    }
+
     // Straight to S3 with the presigned URL; size and type are part of the signature
     fn put_file(&self, upload: &UploadUrl, file: &Path, size: u64, progress: &dyn Fn(u64)) -> Result<()> {
         let response = self
@@ -319,6 +333,51 @@ impl Hub for HttpHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_uses_project_files_and_registers_the_selected_track() {
+        use std::io::{BufRead, BufReader, Seek};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let upload = json!({"uploadUrl": format!("{server}/object"), "fileKey": "key"}).to_string();
+        let worker = std::thread::spawn(move || {
+            for (route, response) in [
+                ("POST /api/v1/files/project/p/upload-url", upload.as_str()),
+                ("PUT /object", ""),
+                ("POST /api/v1/files/project/p", "{}"),
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut lines = reader.by_ref().lines().map(|line| line.unwrap());
+                assert!(lines.next().unwrap().starts_with(&format!("{route} HTTP")));
+                let headers = lines.take_while(|line| !line.is_empty()).collect::<Vec<_>>().join("\n").to_lowercase();
+                let size = headers.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                if route.starts_with("PUT") {
+                    assert!(headers.contains("content-type: application/zip") && !headers.contains("authorization:"));
+                    assert_eq!(body, b"zip");
+                } else {
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(json["mimeType"], "application/zip");
+                    if route.ends_with("upload-url") {
+                        assert_eq!(json["fileSize"], 3);
+                    } else {
+                        assert_eq!(json["trackId"], "t");
+                        assert_eq!(json["fileKey"], "key");
+                        assert_eq!(json["originalFileName"], "test.zip");
+                    }
+                }
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"zip").unwrap();
+        file.rewind().unwrap();
+        let song = crate::song::Song { folder: "song".into(), project_id: "p".into(), track_id: "t".into(), ..Default::default() };
+        HttpHub::new(&server, "token").share(&song, "test.zip", file).unwrap();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn regression_a_rate_limit_ends_the_round_instead_of_failing_every_file() {

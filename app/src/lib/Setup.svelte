@@ -1,4 +1,5 @@
 <script>
+  import Songs from './Songs.svelte';
   import { untrack } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -93,8 +94,9 @@
       <button class="btn" onclick={() => invoke('open_verification', { url: code.verificationUrl })}>Browser erneut öffnen</button>
     </div>
   {:else if step === 3}
-    <h1 class="display">Wo soll dein Ordner liegen?</h1>
-    <p class="muted">Leg ihn dorthin, wo deine DAW sowieso exportiert. Später änderbar.</p>
+    <Songs {info} />
+    <h1 class="display">Oder alle Projekte spiegeln</h1>
+    <p class="muted">Wähle dafür einen eigenen Spiegelordner außerhalb von Records.</p>
     <div class="field">
       <span class="path" title={folder}>{folder}</span>
       <button class="btn" onclick={pickFolder}>Ändern</button>
@@ -135,6 +137,7 @@
     gap: 12px;
     padding: 22px 24px;
     min-height: 0;
+    overflow: auto;
   }
   h1 {
     font-size: 26px;

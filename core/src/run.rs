@@ -9,7 +9,8 @@ use crate::hub::{Error, Hub, Result};
 use crate::layout::{aside_path, file_of, folder_of, safe_name, stem_file, stem_name, version_file, VERSIONS};
 use crate::index::{self, Change};
 use crate::plan::{plan, Action, IndexEntry, Kind, ProjectRef, SkipReason, TrackRef};
-use crate::{remote, scan};
+use crate::{remote, scan, song};
+use song::Song;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Problem {
@@ -19,6 +20,8 @@ pub struct Problem {
 
 #[derive(Debug, Default, Clone)]
 pub struct Report {
+    pub reviewed_tracks: Vec<String>,
+    pub pending: Vec<song::Choice>,
     pub uploaded: Vec<String>,
     pub downloaded: Vec<String>,
     pub problems: Vec<Problem>,
@@ -57,7 +60,7 @@ impl<H: Hub> Syncer<H> {
         let index_file = index::file_for(index_dir, &hub.origin(), root);
         // The single index.json from before becomes this folder's only if hub and folder match; another folder's stays for it
         let legacy = index_dir.join("index.json");
-        if !index_file.exists() && index::is_for(&legacy, &hub.origin(), root) {
+        if !root.as_os_str().is_empty() && !index_file.exists() && index::is_for(&legacy, &hub.origin(), root) {
             let _ = fs::rename(&legacy, &index_file);
         }
         Syncer { hub, root: root.into(), index_file, account: account.into(), state: None, hashed: scan::Hashed::new() }
@@ -108,49 +111,74 @@ impl<H: Hub> Syncer<H> {
         let disk: Vec<_> = scan::scan(&self.root, &entries, now, &mut self.hashed)?.into_iter().filter(|d| !outside(&d.path)).collect();
 
         let actions = plan(&remote, &entries, &disk, now);
-        let files = actions.iter().filter(|a| is_transfer(a)).count();
-        let mut run = Run {
-            hub: &self.hub,
-            root: &self.root,
-            remote: &remote,
-            entries,
-            changes: Vec::new(),
-            index_file: &self.index_file,
-            account: &self.account,
-            kept,
-            journal: None,
-            report: Report::default(),
-            projects: HashMap::new(),
-            tracks: HashMap::new(),
-            progress: &progress,
-            file: 0,
-            files,
-        };
+        let mut run = Run::new(&self.hub, &self.root, &remote, entries, &self.index_file, &self.account, &progress);
+        run.kept = kept;
         run.report.skipped.extend(shadowed.iter().map(|p| (safe_name(&p.name), SkipReason::Collision)));
-        // On disk after every action: a crash mid-round must not leave an index that calls a renamed file deleted
-        let mut result = Ok(());
-        for action in actions {
-            if stop() {
-                break;
-            }
-            let path = action_path(&action).to_string();
-            match run.apply(action) {
-                Ok(()) => {}
-                Err(e @ (Error::Unauthorized | Error::Network(_))) => {
-                    result = Err(e);
-                    break;
-                }
-                Err(e) => run.report.problems.push(Problem { path, message: e.to_string() }),
-            }
-            run.flush()?;
-        }
+        run.execute(actions, stop)
+    }
 
-        // Forget what is gone on both sides
-        let ids: HashSet<&str> = remote.projects.iter().flat_map(|p| &p.tracks).flat_map(|t| t.versions.iter().map(|v| v.id.as_str()).chain(t.stems.iter().map(|s| s.id.as_str()))).collect();
-        run.entries.retain(|e| ids.contains(e.remote_id.as_str()) || checked_path(&self.root, &e.path).is_ok_and(|p| p.exists()));
-        run.entries.extend(run.kept);
-        index::save(&self.index_file, &self.hub.origin(), &self.account, &self.root, run.entries)?;
-        result.map(|()| run.report)
+    pub fn songs(&mut self, songs: &[Song], mirror: Option<&Path>, now: u64, stop: impl Fn() -> bool, progress: impl Fn(&Progress)) -> Result<Report> {
+        if let Some(state) = self.hub.state()? {
+            self.state = Some(state);
+        }
+        let state = self.state.as_mut().ok_or_else(|| Error::Network("Kein Stand vom Hub".into()))?;
+        let mut all = Report::default();
+        let mut next = scan::Hashed::new();
+        for (i, song) in songs.iter().enumerate() {
+            if stop() { break; }
+            let mut sync = || -> Result<Report> {
+                song.validate(&songs[..i], mirror)?;
+                song.present()?;
+                let root = &song.folder;
+                let (file, entries) = song.index(self.index_file.parent().unwrap(), &self.hub.origin(), &self.account)?;
+                let (project, track) = song.track(state)?;
+                let writable = project.can_upload;
+                let disk = song::scan(root, now, &mut self.hashed, &mut next, &mut all.problems)?;
+                let id = track.id.clone();
+                let track = state.projects.iter_mut().flat_map(|p| &mut p.tracks).find(|t| t.id == id).unwrap();
+                let verify = |kind, id: &str, size: u64, hash: &mut Option<String>| -> Result<()> {
+                    if hash.is_none() && !stop() && disk.iter().any(|d| d.size == size || entries.iter().any(|e| e.remote_id == id && e.path == d.path)) {
+                        if kind == Kind::Version {
+                            if let Some(e) = entries.iter().find(|e| e.remote_id == id && e.size == size && e.sha256.is_some()) {
+                                *hash = e.sha256.clone();
+                                return Ok(());
+                            }
+                        }
+                        let tmp = tempfile::tempdir()?;
+                        let path = tmp.path().join("audio");
+                        self.hub.download(kind, id, &path, &|done| progress(&Progress { path: id.into(), upload: false, done, total: size, file: 1, files: 1 }))?;
+                        *hash = Some(scan::sha256(&path)?);
+                    }
+                    Ok(())
+                };
+                for v in &mut track.versions { verify(Kind::Version, &v.id, v.file_size, &mut v.sha256)?; }
+                for s in &mut track.stems { verify(Kind::Stem, &s.id, s.file_size, &mut s.sha256)?; }
+                let actions = song::plan(song, track, writable, &entries, &disk, &mut all.pending);
+                let mut run = Run::new(&self.hub, root, state, entries, &file, &self.account, &progress);
+                run.song = Some(&disk);
+                run.execute(actions, &stop)
+            };
+            let folder = song.folder.display();
+            match sync() {
+                Ok(r) => {
+                    if r.busy == 0 && !stop() {
+                        all.reviewed_tracks.push(song.track_id.clone());
+                        if song.since.is_none() && !all.pending.iter().any(|c| c.track_id == song.track_id) {
+                            all.problems.push(Problem { path: folder.to_string(), message: "Abgleich freigeben / Approve sync".into() });
+                        }
+                    }
+                    all.uploaded.extend(r.uploaded);
+                    all.downloaded.extend(r.downloaded);
+                    all.busy += r.busy;
+                    all.skipped.extend(r.skipped.into_iter().map(|(p, reason)| (format!("{folder}/{p}"), reason)));
+                    all.problems.extend(r.problems.into_iter().map(|p| Problem { path: format!("{folder}/{}", p.path), message: p.message }));
+                }
+                Err(e @ (Error::Unauthorized | Error::Network(_))) => return Err(e),
+                Err(e) => all.problems.push(Problem { path: folder.to_string(), message: e.to_string() }),
+            }
+        }
+        self.hashed = next;
+        Ok(all)
     }
 }
 
@@ -176,6 +204,7 @@ fn action_path(action: &Action) -> &str {
 
 struct Run<'a, H: Hub> {
     hub: &'a H,
+    song: Option<&'a [crate::plan::DiskFile]>,
     root: &'a Path,
     remote: &'a remote::State,
     entries: Vec<IndexEntry>,
@@ -202,8 +231,45 @@ fn checked_path(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(root.join(path))
 }
 
-impl<H: Hub> Run<'_, H> {
+impl<'a, H: Hub> Run<'a, H> {
+    fn new(hub: &'a H, root: &'a Path, remote: &'a remote::State, entries: Vec<IndexEntry>, index_file: &'a Path, account: &'a str, progress: &'a dyn Fn(&Progress)) -> Self {
+        Self {
+            hub, root, remote, entries, index_file, account, progress, song: None,
+            changes: Vec::new(), kept: Vec::new(), journal: None, report: Report::default(),
+            projects: HashMap::new(), tracks: HashMap::new(), file: 0, files: 0,
+        }
+    }
+
+    fn execute(mut self, actions: Vec<Action>, stop: impl Fn() -> bool) -> Result<Report> {
+        self.files = actions.iter().filter(|a| is_transfer(a)).count();
+        // On disk after every action: a crash mid-round must not leave an index that calls a renamed file deleted
+        let mut result = Ok(());
+        for action in actions {
+            if stop() {
+                break;
+            }
+            let path = action_path(&action).to_string();
+            match self.apply(action) {
+                Ok(()) => {}
+                Err(e @ (Error::Unauthorized | Error::Network(_))) => {
+                    result = Err(e);
+                    break;
+                }
+                Err(e) => self.report.problems.push(Problem { path, message: e.to_string() }),
+            }
+            self.flush()?;
+        }
+
+        // Forget what is gone on both sides
+        let ids: HashSet<&str> = self.remote.projects.iter().flat_map(|p| &p.tracks).flat_map(|t| t.versions.iter().map(|v| v.id.as_str()).chain(t.stems.iter().map(|s| s.id.as_str()))).collect();
+        self.entries.retain(|e| ids.contains(e.remote_id.as_str()) || checked_path(self.root, &e.path).is_ok_and(|p| p.exists()));
+        self.entries.extend(self.kept);
+        index::save(self.index_file, &self.hub.origin(), self.account, self.root, self.entries)?;
+        result.map(|()| self.report)
+    }
+
     fn abs(&self, path: &str) -> Result<PathBuf> {
+        if self.song.is_some() { return Ok(song::checked(self.root, path)?); }
         checked_path(self.root, path)
     }
 
@@ -250,7 +316,10 @@ impl<H: Hub> Run<'_, H> {
         }
         let source = self.abs(from)?;
         let target = self.abs(to)?;
-        fs::create_dir_all(target.parent().unwrap())?;
+        if self.song.is_none() { fs::create_dir_all(target.parent().unwrap())?; }
+        if self.song.is_some() && target.try_exists()? {
+            return Err(Error::Conflict("Datei existiert / File exists".into()));
+        }
         fs::rename(source, target)?;
         Ok(())
     }
@@ -289,14 +358,28 @@ impl<H: Hub> Run<'_, H> {
         let progress = self.progress_of(path, true, fs::metadata(&file)?.len());
         progress(0);
         let sha = scan::sha256(&file)?;
+        if self.song.is_some_and(|disk| !disk.iter().any(|d| d.path == path && d.sha256.as_ref() == Some(&sha))) {
+            return Err(Error::Conflict("Datei geändert / File changed".into()));
+        }
         let sent = send(self.hub, &file, &sha, &progress)?;
         Ok((sent, sha))
     }
 
     fn download(&mut self, path: &str, kind: Kind, remote_id: &str) -> Result<()> {
         let target = self.abs(path)?;
-        fs::create_dir_all(target.parent().unwrap())?;
-        let part = target.with_file_name(format!(".musichub-{}.part", file_of(path)));
+        if self.song.is_none() { fs::create_dir_all(target.parent().unwrap())?; }
+        if self.song.is_some() && target.try_exists()? {
+            let hash = scan::sha256(&target)?;
+            if !self.entries.iter().any(|e| e.path == path && e.sha256.as_ref() == Some(&hash)) {
+                return Err(Error::Conflict("Datei geändert / File changed".into()));
+            }
+        }
+        let before = target.symlink_metadata().ok().map(|m| (m.len(), m.modified().ok()));
+        let tmp;
+        let part = if self.song.is_some() {
+            tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
+            tmp.path().to_owned()
+        } else { target.with_file_name(format!(".musichub-{}.part", file_of(path))) };
         let (sha, size) = self.remote_file(remote_id).unwrap_or_default();
         let downloaded = {
             let progress = self.progress_of(path, false, size);
@@ -306,6 +389,12 @@ impl<H: Hub> Run<'_, H> {
         if let Err(e) = downloaded {
             let _ = fs::remove_file(&part);
             return Err(e);
+        }
+        if self.song.is_some() {
+            let after = self.abs(path)?.symlink_metadata().ok().map(|m| (m.len(), m.modified().ok()));
+            if before != after || part.metadata()?.len() != size || sha.as_ref().is_some_and(|h| scan::sha256(&part).as_ref().ok() != Some(h)) {
+                return Err(Error::Conflict("Datei geändert / File changed".into()));
+            }
         }
         fs::rename(&part, &target)?;
         let sha = match sha {
@@ -361,7 +450,7 @@ impl<H: Hub> Run<'_, H> {
     // Moves an uploaded file to `to`, where the hub's name puts it, and remembers it there
     fn place_upload(&mut self, path: &str, to: String, kind: Kind, remote_id: &str, sha: String) -> Result<()> {
         // Saved over an existing file: the old one comes down again in the next round
-        let target = if self.abs(&to)?.exists() { path.to_string() } else { to };
+        let target = if self.song.is_some() && (kind == Kind::Stem || !path.contains('/')) || self.abs(&to)?.exists() { path.to_string() } else { to };
         // It is in the hub now: a file that can't move yet (locked, say) is remembered where it is, the next round moves it
         let target = if self.rename(path, &target).is_ok() { target } else { path.to_string() };
         self.forget(path);
@@ -394,12 +483,13 @@ impl<H: Hub> Run<'_, H> {
                 let track_id = self.track(&track)?;
                 let (version, sha) =
                     self.upload(&path, |hub, file, sha, progress| hub.upload_version(&track_id, file, label.as_deref(), parent_version_id.as_deref(), sha, progress))?;
-                let to = format!("{}/{}", Self::version_dir(&path), version_file(&version));
+                let dir = if self.song.is_some() { folder_of(&path).to_string() } else { Self::version_dir(&path) };
+                let to = format!("{dir}/{}", version_file(&version));
                 self.place_upload(&path, to, Kind::Version, &version.id, sha)
             }
             Action::UploadStem { path, dir, track, name } => {
                 let dir = dir.as_deref().unwrap_or_else(|| folder_of(&path));
-                if self.abs(dir)?.is_symlink() {
+                if self.song.is_none() && self.abs(dir)?.is_symlink() {
                     self.report.skipped.push((path, SkipReason::Collision));
                     return Ok(());
                 }

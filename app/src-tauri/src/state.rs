@@ -4,6 +4,7 @@ use musichub_sync_core::layout::{file_of, folder_of, STEMS, VERSIONS};
 use musichub_sync_core::login::Session;
 use musichub_sync_core::plan::SkipReason;
 use musichub_sync_core::remote;
+use musichub_sync_core::song::Song;
 use musichub_sync_core::run::{Problem, Progress, Report};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     server: Option<String>,
     pub folder: Option<PathBuf>,
+    pub songs: Option<Vec<Song>>,
     pub email: Option<String>,
     // Whose folder it is; stays after a logout, so another account gets a folder of its own
     pub account: Option<String>,
@@ -45,6 +47,7 @@ impl Config {
                 let parent = self.folder.as_deref().and_then(Path::parent).unwrap_or(home);
                 next.folder = Some(parent.join(format!("Music Hub ({account})")));
             }
+            next.songs = None;
             next.excluded.clear();
             next.ready = false;
         }
@@ -54,6 +57,30 @@ impl Config {
         next.save(file).map_err(|e| e.to_string())?;
         store(&credential)?;
         *self = next;
+        Ok(())
+    }
+
+    pub fn bind(&mut self, song: Song) -> std::io::Result<()> {
+        song.validate(self.songs.as_deref().unwrap_or_default(), self.folder.as_deref())?;
+        self.server = Some(self.server());
+        self.songs.get_or_insert_default().push(song);
+        self.ready = false;
+        Ok(())
+    }
+
+    pub fn review(&mut self, song: &Song, choices: Vec<musichub_sync_core::song::Choice>, status: &Status, now: u64) -> Result<(), String> {
+        let binding = self.songs.iter_mut().flatten().find(|s| *s == song).ok_or("Song geändert / Song changed")?;
+        let pending: Vec<_> = status.pending.iter().filter(|c| c.track_id == song.track_id).collect();
+        let same_files = pending.len() == choices.len() && pending.iter().zip(&choices).all(|(p, c)| {
+            let allowed = p.kind == c.kind || c.kind.is_none() || p.kind.is_none() && !p.path.contains('/');
+            p.track_id == c.track_id && p.path == c.path && p.hash == c.hash && allowed
+        });
+        if !matches!(status.state.as_str(), "synced" | "attention") || !status.reviewed_tracks.contains(&song.track_id) || !same_files {
+            return Err("Auswahl geändert / Selection changed".into());
+        }
+        binding.since.get_or_insert(now);
+        binding.choices.retain(|old| !choices.iter().any(|c| c.path == old.path));
+        binding.choices.extend(choices);
         Ok(())
     }
 
@@ -68,6 +95,7 @@ pub struct ProjectInfo {
     pub id: String,
     pub name: String,
     pub tracks: usize,
+    pub choices: Vec<(String, String)>,
     pub bytes: u64,
 }
 
@@ -77,6 +105,7 @@ impl From<&remote::Project> for ProjectInfo {
             id: p.id.clone(),
             name: p.name.clone(),
             tracks: p.tracks.len(),
+            choices: p.tracks.iter().map(|t| (t.id.clone(), t.name.clone())).collect(),
             bytes: p.tracks.iter().map(|t| t.versions.iter().map(|v| v.file_size).sum::<u64>() + t.stems.iter().map(|s| s.file_size).sum::<u64>()).sum(),
         }
     }
@@ -95,6 +124,8 @@ pub struct Status {
     pub busy: usize,
     // The up- or download under way
     pub transfer: Option<TransferInfo>,
+    pub reviewed_tracks: Vec<String>,
+    pub pending: Vec<musichub_sync_core::song::Choice>,
     pub problems: Vec<Problem>,
     pub projects: Vec<ProjectInfo>,
     pub update: Option<UpdateInfo>,
@@ -130,6 +161,11 @@ impl From<&Progress> for TransferInfo {
 impl Status {
     pub fn finish_round(&mut self, report: Report, projects: Vec<ProjectInfo>, now: u64) {
         let mut problems = report.problems;
+        self.reviewed_tracks = report.reviewed_tracks;
+        self.pending = report.pending;
+        if !self.pending.is_empty() {
+            problems.push(Problem { path: "Songs".into(), message: format!("{} Dateien prüfen / Review files", self.pending.len()) });
+        }
         problems.extend(report.skipped.iter().filter_map(|(path, reason)| {
             let message = match reason {
                 SkipReason::NoUploadRights => "Keine Upload-Rechte in diesem Projekt, die Datei bleibt lokal",
@@ -138,6 +174,9 @@ impl Status {
                 SkipReason::LocalOnly => "Deine Fassung, bleibt lokal",
                 SkipReason::Unplaced if !path.contains('/') => "Liegt in keinem Projektordner, leg die Datei in einen, dann geht sie hoch",
                 SkipReason::Unplaced => {
+                    if path.matches('/').count() == 3 && file_of(path).contains('#') {
+                        return Some(Problem { path: path.clone(), message: "Songordner in Einstellungen verknüpfen / Link song folder in Settings".into() });
+                    }
                     let track = folder_of(folder_of(path));
                     return Some(Problem { path: path.clone(), message: format!("→ {track}/{STEMS}/ · {track}/{VERSIONS}/") });
                 }
@@ -192,6 +231,32 @@ impl Status {
 mod tests {
     use super::*;
     use musichub_sync_core::login::User;
+
+    #[test]
+    fn existing_mirror_stays_active_until_explicit_link_and_account_switch_clears_links() {
+        let mut config: Config = serde_json::from_str(r#"{"folder":"Mirror","excluded":[],"paused":false,"ready":true,"account":"a"}"#).unwrap();
+        assert!(config.ready && config.songs.is_none());
+        let dir = std::env::temp_dir().join(format!("sync-binding-{}", std::process::id()));
+        for name in [STEMS, VERSIONS] { std::fs::create_dir_all(dir.join(name)).unwrap(); }
+        let song = Song { folder: dir.canonicalize().unwrap(), project_id: "p".into(), track_id: "t".into(), ..Default::default() };
+        config.bind(song.clone()).unwrap();
+        assert!(!config.ready && config.folder == Some("Mirror".into()));
+        assert!(config.bind(song.clone()).is_err());
+        let choice = musichub_sync_core::song::Choice { track_id: "t".into(), path: "Extra.wav".into(), hash: "a".into(), kind: None };
+        let mut status = Status::default();
+        assert!(config.review(&song, vec![], &status, 2).is_err());
+        status.finish_round(Report { reviewed_tracks: vec!["t".into()], pending: vec![choice.clone()], ..Report::default() }, vec![], 1);
+        assert!(config.review(&song, vec![], &status, 2).is_err());
+        let changed = musichub_sync_core::song::Choice { hash: "b".into(), ..choice.clone() };
+        assert!(config.review(&song, vec![changed], &status, 2).is_err());
+        config.review(&song, vec![choice], &status, 2).unwrap();
+        let file = dir.join("config.json");
+        config.sign_in(session("b"), &dir, &file, |_| Ok(())).unwrap();
+        assert!(config.songs.is_none() && !config.ready);
+        std::fs::remove_file(file).unwrap();
+        for name in [STEMS, VERSIONS] { std::fs::remove_dir(dir.join(name)).unwrap(); }
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn regression_skipped_wavs_and_failed_uploads_never_show_all_synced() {

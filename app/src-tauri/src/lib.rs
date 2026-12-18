@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use musichub_sync_core::hub::{Error, HttpHub, Hub};
 use musichub_sync_core::layout::file_of;
 use musichub_sync_core::login;
+use musichub_sync_core::{song::Song, snapshot};
 use musichub_sync_core::run::Syncer;
 
 mod state;
@@ -36,6 +37,7 @@ struct Shared {
     kick: Sender<()>,
     // A newer release, waiting for the user to install it
     update: Mutex<Option<Update>>,
+    sharing: Mutex<()>,
 }
 
 fn now() -> u64 {
@@ -124,14 +126,15 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
             let server = config.server();
             (config.clone(), token(&config), server, shared.status.lock().unwrap().generation)
         };
-        match (token, &config.folder) {
+        let root = if config.songs.is_some() { Some(PathBuf::new()) } else { config.folder.clone() };
+        match (token, &root) {
             (None, _) => {
                 // Logged out: nothing of the old session (token, the hub's last state) stays around
                 syncer = None;
                 round_status(&app, generation, Status::logged_out);
             }
             (Some(_), None) => round_status(&app, generation, |s| s.state = "setup".into()),
-            (Some(_), Some(_)) if !config.ready => round_status(&app, generation, |s| s.state = "setup".into()),
+            (Some(_), Some(_)) if !config.ready && config.songs.is_none() => round_status(&app, generation, |s| s.state = "setup".into()),
             (Some(_), _) if config.paused => round_status(&app, generation, |s| s.state = "paused".into()),
             (Some(token), Some(folder)) => {
                 let fresh = !matches!(&syncer, Some((s, f, t, _)) if *s == server && f == folder && *t == token);
@@ -143,23 +146,23 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
                 // Any setting changed in the popover (pause, folder, projects, logout) ends the round after the current
                 // action; its kick starts the next one right away with the new settings
                 let last_progress = Cell::new(None::<Instant>);
-                let result = s.run(
-                    &config.excluded,
-                    now(),
-                    || {
-                        let changed = *shared.config.lock().unwrap() != config;
-                        let status = shared.status.lock().unwrap();
-                        changed || status.generation != generation || status.installing()
-                    },
-                    |p| {
-                        // Every new file and its end show right away, its bytes in between a few times a second
-                        if p.done > 0 && p.done != p.total && last_progress.get().is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
-                            return;
-                        }
-                        last_progress.set(Some(Instant::now()));
-                        round_status(&app, generation, |st| st.transfer = Some(p.into()));
-                    },
-                );
+                let stop = || {
+                    let changed = *shared.config.lock().unwrap() != config;
+                    let status = shared.status.lock().unwrap();
+                    changed || status.generation != generation || status.installing()
+                };
+                let progress = |p: &musichub_sync_core::run::Progress| {
+                    // Every new file and its end show right away, its bytes in between a few times a second
+                    if p.done > 0 && p.done != p.total && last_progress.get().is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+                        return;
+                    }
+                    last_progress.set(Some(Instant::now()));
+                    round_status(&app, generation, |st| st.transfer = Some(p.into()));
+                };
+                let result = match &config.songs {
+                    Some(songs) => s.songs(songs, config.folder.as_deref(), now(), stop, progress),
+                    None => s.run(&config.excluded, now(), stop, progress),
+                };
                 {
                     let mut status = shared.status.lock().unwrap();
                     if let Err(Error::Io(e)) = &result {
@@ -280,6 +283,7 @@ fn status(shared: State<Shared>, app: AppHandle) -> serde_json::Value {
         "email": config.email,
         "folder": config.folder.clone().unwrap_or_else(|| default_folder(&app)),
         "excluded": config.excluded,
+        "songs": config.songs,
         "paused": config.paused,
         "version": env!("CARGO_PKG_VERSION"),
     })
@@ -347,7 +351,7 @@ fn open_verification(app: AppHandle, url: String) {
 fn configure(app: AppHandle, shared: State<Shared>, folder: Option<PathBuf>, excluded: Option<Vec<String>>, paused: Option<bool>) {
     update_config(&app, &shared, |config| {
         // Only a folder chosen by the user finishes the setup, never a suggested one
-        if let Some(folder) = folder {
+        if let Some(folder) = folder.filter(|_| config.songs.is_none()) {
             config.folder = Some(folder);
             config.ready = true;
         }
@@ -358,6 +362,76 @@ fn configure(app: AppHandle, shared: State<Shared>, folder: Option<PathBuf>, exc
             config.paused = paused;
         }
     });
+}
+
+#[tauri::command(async)]
+fn bind_song(app: AppHandle, shared: State<Shared>, mut song: Song) -> Result<(), String> {
+    let mut next = shared.config.lock().unwrap().clone();
+    let original = next.clone();
+    let hub = hub(&shared)?;
+    let state = hub.state().map_err(|e| e.to_string())?.unwrap_or_default();
+    song.track(&state).map_err(|e| e.to_string())?;
+    song.folder = song.folder.canonicalize().map_err(|e| e.to_string())?;
+    song.choices.clear();
+    song.since = None;
+    next.bind(song.clone()).map_err(|e| e.to_string())?;
+    let mut config = shared.config.lock().unwrap();
+    if *config != original { return Err("Einstellungen geändert / Settings changed".into()); }
+    song.prepare(&index_dir(&app), &hub.origin(), next.account.as_deref().unwrap_or_default()).map_err(|e| e.to_string())?;
+    next.save(&config_file(&app)).map_err(|e| e.to_string())?;
+    *config = next;
+    shared.status.lock().unwrap().reviewed_tracks.clear();
+    drop(config);
+    kick(&shared);
+    Ok(())
+}
+
+#[tauri::command]
+fn review_song(app: AppHandle, shared: State<Shared>, song: Song, choices: Vec<musichub_sync_core::song::Choice>) -> Result<(), String> {
+    let mut config = shared.config.lock().unwrap();
+    let mut next = config.clone();
+    next.review(&song, choices, &shared.status.lock().unwrap(), now())?;
+    next.save(&config_file(&app)).map_err(|e| e.to_string())?;
+    *config = next;
+    shared.status.lock().unwrap().reviewed_tracks.clear();
+    drop(config);
+    kick(&shared);
+    Ok(())
+}
+
+#[tauri::command]
+fn unlink_song(app: AppHandle, shared: State<Shared>, track_id: String) -> Result<(), String> {
+    let mut config = shared.config.lock().unwrap();
+    let mut next = config.clone();
+    if let Some(songs) = &mut next.songs {
+        songs.retain(|s| s.track_id != track_id);
+    }
+    next.save(&config_file(&app)).map_err(|e| e.to_string())?;
+    *config = next;
+    shared.status.lock().unwrap().reviewed_tracks.clear();
+    drop(config);
+    kick(&shared);
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn share_song(app: AppHandle, shared: State<Shared>, song: Song) -> Result<String, String> {
+    let _guard = shared.sharing.try_lock().map_err(|_| "Upload läuft / Upload in progress")?;
+    let config = shared.config.lock().unwrap().clone();
+    if !config.songs.as_ref().is_some_and(|songs| songs.contains(&song)) {
+        return Err("Unbekannter Song / Unknown song".into());
+    }
+    song.validate(&[], config.folder.as_deref()).map_err(|e| e.to_string())?;
+    let hub = HttpHub::new(&config.server(), &token(&config).ok_or("Nicht angemeldet")?);
+    let state = hub.state().map_err(|e| e.to_string())?.unwrap_or_default();
+    if !song.track(&state).map_err(|e| e.to_string())?.0.can_upload {
+        return Err("Keine Upload-Rechte / Upload denied".into());
+    }
+    song.index(&index_dir(&app), &hub.origin(), config.account.as_deref().unwrap_or_default()).map_err(|e| e.to_string())?;
+    let (name, file) = snapshot::archive(&song.folder).map_err(|e| e.to_string())?;
+    if *shared.config.lock().unwrap() != config { return Err("Einstellungen geändert / Settings changed".into()); }
+    hub.share(&song, &name, file).map_err(|e| e.to_string())?;
+    Ok(name)
 }
 
 // One project in or out; changed under the lock, so quick clicks never undo each other
@@ -392,7 +466,14 @@ fn activity(shared: State<Shared>) -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 fn open_folder(app: AppHandle, shared: State<Shared>, path: Option<String>) {
-    let folder = shared.config.lock().unwrap().folder.clone().unwrap_or_else(|| default_folder(&app));
+    let config = shared.config.lock().unwrap();
+    if let Some(songs) = &config.songs {
+        if let Some(song) = songs.iter().find(|s| Some(&s.track_id) == path.as_ref()) {
+            let _ = app.opener().open_path(song.folder.to_string_lossy(), None::<&str>);
+        }
+        return;
+    }
+    let folder = config.folder.clone().unwrap_or_else(|| default_folder(&app));
     // Not created here: an empty folder in place of a moved or unmounted one would look like every file deleted
     let target = match path {
         // Only folders inside the sync folder
@@ -473,6 +554,10 @@ pub fn run() {
             login_start,
             open_verification,
             configure,
+            bind_song,
+            review_song,
+            unlink_song,
+            share_song,
             sync_project,
             projects,
             activity,
@@ -492,8 +577,8 @@ pub fn run() {
             if let Ok(old) = keyring::Entry::new(KEYRING_SERVICE, "session") {
                 let _ = old.delete_credential();
             }
-            let first_run = !config.ready || token(&config).is_none();
-            app.manage(Shared { config: Mutex::new(config), status: Mutex::new(Status::default()), kick: kick_tx, update: Mutex::new(None) });
+            let first_run = (!config.ready && config.songs.is_none()) || token(&config).is_none();
+            app.manage(Shared { config: Mutex::new(config), status: Mutex::new(Status::default()), kick: kick_tx, update: Mutex::new(None), sharing: Mutex::new(()) });
 
             // A template icon follows the menu bar's colours on macOS; elsewhere the light wave suits dark panels
             let icon = if cfg!(target_os = "macos") {

@@ -6,3 +6,5 @@ pub mod plan;
 pub mod remote;
 pub mod run;
 pub mod scan;
+pub mod song;
+pub mod snapshot;

@@ -813,3 +813,183 @@ fn regression_detected_stems_stay_out_of_linked_folders() {
     assert!(s.exists("Band/Song/Kick.wav"));
     assert!(!s._dir.path().join("Kick.wav").exists());
 }
+
+use musichub_sync_core::song::Song;
+
+fn linked() -> (Setup, Song) {
+    let mut s = setup(FakeHub::new());
+    s.root = s._dir.path().canonicalize().unwrap().join("Records/Artist/Album/Side/Song");
+    for dir in ["Stems", "Versionen"] {
+        fs::create_dir_all(s.root.join(dir)).unwrap();
+    }
+    let song = Song { folder: s.root.clone(), project_id: "p1".into(), track_id: "t1".into(), since: Some(0), ..Song::default() };
+    (s, song)
+}
+
+impl Setup {
+    fn songs(&mut self, song: &Song) -> musichub_sync_core::run::Report {
+        self.syncer.songs(std::slice::from_ref(song), None, later(), || false, |_| {}).unwrap()
+    }
+}
+
+#[test]
+fn linked_song_adopts_existing_ids_and_syncs_only_direct_audio() {
+    let (mut s, song) = linked();
+    let other = s.syncer.hub.add_track("p1", "Other");
+    s.syncer.hub.add_stem(&other, "Extra", b"unrelated");
+    s.syncer.hub.track_mut("t1", |t| t.versions[0].sha256 = None);
+    for path in ["private.wav", "Test.logicx/Media/In.wav", "Audio Files/A.wav", "Stems/nested/x.wav", "Versionen/info.txt"] {
+        s.write(path, b"private");
+    }
+    s.write("Versionen/Mix.wav", b"mix one");
+    s.write("Stems/Kit.wav", b"drums");
+    let r = s.songs(&song);
+    assert!(r.uploaded.is_empty() && r.downloaded.is_empty() && r.problems.is_empty(), "{r:?}");
+    let (_, entries) = song.index(s._dir.path(), "", "a@band.de").unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|e| e.remote_id == "s3" && e.path == "Stems/Kit.wav"));
+    s.write("Stems/Kit.wav", b"changed");
+    s.write("Versionen/new.wav", b"new mix");
+    let r = s.songs(&song);
+    assert_eq!(r.uploaded.len(), 2, "{r:?}");
+    assert_eq!(s.syncer.hub.files.borrow()["s3"], b"changed");
+    assert_eq!(s.syncer.hub.versions().len(), 2);
+    s.syncer.hub.add_stem("t1", "Vocal", b"voice");
+    let r = s.songs(&song);
+    assert!(r.uploaded.is_empty(), "{r:?}");
+    assert_eq!(s.read("Stems/Vocal.wav"), b"voice");
+    assert!(!s.exists("Stems/Extra.wav"));
+    assert_eq!(s.read("private.wav"), b"private");
+}
+
+#[test]
+fn linked_song_conflict_keeps_both_and_missing_folders_never_delete() {
+    let (mut s, song) = linked();
+    assert_eq!(s.songs(&song).downloaded.len(), 2);
+    s.write("Stems/Drums.wav", b"local");
+    s.write("Stems/Drums (lokal).wav", b"first");
+    s.syncer.hub.files.borrow_mut().insert("s3".into(), b"other".to_vec());
+    s.syncer.hub.track_mut("t1", |t| t.stems[0].sha256 = Some(sha(b"other")));
+    assert_eq!(s.songs(&song).problems.len(), 1);
+    assert_eq!(s.read("Stems/Drums.wav"), b"other");
+    assert_eq!(s.read("Stems/Drums (lokal).wav"), b"first");
+    assert_eq!(s.read("Stems/Drums (lokal 2).wav"), b"local");
+    fs::rename(s.root.join("Stems"), s.root.join("Moved")).unwrap();
+    assert_eq!(s.songs(&song).problems.len(), 1);
+    assert!(!s.exists("Stems"));
+    fs::rename(&s.root, s.root.with_file_name("Moved")).unwrap();
+    assert_eq!(s.songs(&song).problems.len(), 1);
+    assert!(!s.root.exists());
+    assert_eq!(s.syncer.hub.files.borrow()["s3"], b"other");
+}
+
+#[test]
+fn linked_song_rejects_duplicate_bindings_wrong_account_and_missing_track() {
+    let (mut s, song) = linked();
+    let other = s.syncer.hub.add_track("p1", "Other");
+    let second = Song { track_id: other, ..song.clone() };
+    assert!(second.validate(std::slice::from_ref(&song), None).is_err());
+    assert!(song.validate(&[], Some(&song.folder)).is_err());
+    let (_, same_track) = linked();
+    assert!(song.validate(&[same_track], None).is_err());
+    song.prepare(s._dir.path(), "", "a@band.de").unwrap();
+    assert!(second.index(s._dir.path(), "", "someone else").is_err());
+    assert_eq!(s.songs(&song).downloaded.len(), 2);
+    assert!(song.index(s._dir.path(), "", "someone else").is_err());
+    assert!(second.index(s._dir.path(), "", "a@band.de").unwrap().1.is_empty());
+    s.syncer.hub.state.borrow_mut().projects.clear();
+    assert_eq!(s.songs(&song).problems.len(), 1);
+    assert_eq!(s.read("Stems/Drums.wav"), b"drums");
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_song_refuses_symlinks() {
+    let (mut s, song) = linked();
+    s.write("Test.logicx/Media/in.wav", b"private");
+    std::os::unix::fs::symlink(s.root.join("Test.logicx/Media/in.wav"), s.root.join("Stems/in.wav")).unwrap();
+    let r = s.songs(&song);
+    assert!(r.uploaded.is_empty() && !r.problems.is_empty());
+}
+
+#[test]
+fn first_link_reviews_additional_files_by_content_before_any_upload() {
+    let (mut s, mut song) = linked();
+    song.since = None;
+    s.write("Stems/Kit.wav", b"drums");
+    s.write("Stems/Extra.wav", b"extra");
+    s.write("Raw.wav", b"private");
+    s.write("Mix 01.wav", b"bounce");
+    let r = s.songs(&song);
+    assert!(r.uploaded.is_empty());
+    assert_eq!(r.pending.len(), 3);
+    assert!(r.pending.iter().any(|c| c.path == "Raw.wav" && c.kind.is_none()));
+    assert!(r.pending.iter().any(|c| c.path == "Mix 01.wav" && c.kind == Some(Kind::Version)));
+    song.choices = r.pending;
+    song.since = Some(0);
+    s.write("Stems/Extra.wav", b"other content");
+    let r = s.songs(&song);
+    assert_eq!(r.uploaded, ["Mix 01.wav"]);
+    assert_eq!(r.pending.len(), 1);
+    assert_eq!(r.pending[0].path, "Stems/Extra.wav");
+    assert_eq!(s.syncer.hub.versions().len(), 2);
+    assert_eq!(s.read("Raw.wav"), b"private");
+}
+
+#[test]
+fn regression_steffi_demo_in_nested_mirror_links_eight_regions_then_revises_the_same_ids() {
+    let mut s = setup(FakeHub::new());
+    let mirror = s.root.clone();
+    s.root = mirror.join("Daddy Longleg/Demos/Steffi Demo");
+    let channels = [1, 2, 3, 4, 5, 6, 7, 11];
+    let write = |s: &Setup, suffix: &str, gain: u8| {
+        for channel in channels {
+            let samples = (0..800).flat_map(|i| {
+                let phase = i as f32 * channel as f32 * gain as f32 * 0.1;
+                ((phase.sin() * 1500.) as i16).to_le_bytes()
+            });
+            let mut wav = b"RIFF\x64\x06\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x40\x06\0\0".to_vec();
+            wav.extend(samples);
+            s.write(&format!("_Steffi Demo_{channel}#01{suffix}.wav"), &wav);
+        }
+    };
+    write(&s, "", 0);
+    write(&s, "_1", 1);
+    let r = s.round();
+    assert!(r.uploaded.is_empty());
+    assert_eq!(r.skipped.iter().filter(|(_, reason)| *reason == SkipReason::Unplaced).count(), 16);
+    let id = s.syncer.hub.add_track("p1", "Steffi Demo");
+    let mut song = Song { folder: s.root.canonicalize().unwrap(), project_id: "p1".into(), track_id: id.clone(), ..Song::default() };
+    song.validate(&[], Some(&mirror)).unwrap();
+    song.prepare(s._dir.path(), "", "a@band.de").unwrap();
+    let first = s.songs(&song);
+    assert_eq!(first.pending.len(), 16, "{first:?}");
+    assert!(first.uploaded.is_empty());
+    for c in &first.pending {
+        assert_eq!(c.kind, c.path.ends_with("#01_1.wav").then_some(Kind::Stem));
+    }
+    song.choices = first.pending;
+    song.since = Some(later());
+    let r = s.songs(&song);
+    assert_eq!(r.uploaded.len(), 8, "{r:?}");
+    let ids = s.syncer.hub.track_mut(&id, |t| t.stems.clone());
+    assert_eq!(ids.len(), 8);
+    assert!(s.songs(&song).uploaded.is_empty());
+    write(&s, "_2", 2);
+    let second = s.songs(&song);
+    assert!(second.uploaded.is_empty());
+    assert_eq!(second.pending.len(), 8);
+    song.choices.extend(second.pending);
+    assert_eq!(s.songs(&song).uploaded.len(), 8);
+    let revisions = s.syncer.hub.track_mut(&id, |t| t.stems.clone());
+    assert_eq!(revisions.len(), 8);
+    for (a, b) in ids.iter().zip(revisions) {
+        assert_eq!(a.id, b.id);
+        assert_ne!(a.sha256, b.sha256);
+    }
+    assert!(s.songs(&song).uploaded.is_empty());
+    for channel in channels {
+        assert!(s.exists(&format!("_Steffi Demo_{channel}#01.wav")));
+        assert!(s.exists(&format!("_Steffi Demo_{channel}#01_1.wav")));
+    }
+}

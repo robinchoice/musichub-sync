@@ -84,7 +84,7 @@
     <span class="pill" style="background: var(--new)"></span>
     <div>
       <b>Alles synchron</b>
-      <div class="muted small">{synced.length} Projekt{synced.length === 1 ? '' : 'e'} · {size(bytes)}{status.lastSync ? ` · geprüft ${ago(status.lastSync * 1000)}` : ''}</div>
+      <div class="muted small">{#if info.songs}{info.songs.length} Songs{:else}{synced.length} Projekt{synced.length === 1 ? '' : 'e'} · {size(bytes)}{/if}{status.lastSync ? ` · geprüft ${ago(status.lastSync * 1000)}` : ''}</div>
     </div>
   {/if}
 </section>
@@ -107,7 +107,7 @@
       <li>
         <span class="av" style="background: var(--error)">!</span>
         <div class="what"><b>{p.path.split('/').pop()}</b><div class="muted small">{p.message}</div></div>
-        <button class="act" onclick={() => invoke('open_folder', { path: p.path.split('/').slice(0, -1).join('/') })}>Zeigen</button>
+        {#if info.songs}<button class="act" onclick={onsettings}>Songs</button>{:else}<button class="act" onclick={() => invoke('open_folder', { path: p.path.split('/').slice(0, -1).join('/') })}>Zeigen</button>{/if}
       </li>
     {/each}
   </ul>
@@ -138,7 +138,7 @@
 </ul>
 
 <footer>
-  <button class="btn" onclick={() => invoke('open_folder', {})}>Ordner öffnen</button>
+  {#if info.songs}<button class="btn" onclick={onsettings}>Songs</button>{:else}<button class="btn" onclick={() => invoke('open_folder', {})}>Ordner öffnen</button>{/if}
   <button class="btn primary" onclick={() => invoke('open_hub', {})}>Music Hub öffnen ↗</button>
 </footer>
 

@@ -1,4 +1,5 @@
 <script>
+  import Songs from './Songs.svelte';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { open } from '@tauri-apps/plugin-dialog';
@@ -31,6 +32,8 @@
 </div>
 
 <div class="settings">
+  <Songs {info} />
+  {#if !info.songs}
   <div class="group">
     <div class="it">
       <div class="grow"><div>Ordner</div><div class="muted small path" title={info.folder}>{info.folder}</div></div>
@@ -54,6 +57,7 @@
       <div class="it muted small">Abgewählte Projekte bleiben, wie sie sind, und werden nicht mehr abgeglichen.</div>
     {/if}
   </div>
+  {/if}
 
   <div class="group">
     <div class="it">

@@ -2370,6 +2370,7 @@ dependencies = [
  "tempfile",
  "trash",
  "ureq",
+ "zip",
 ]
 
 [[package]]
