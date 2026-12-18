@@ -7,7 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::layout::{
-    aside_path, file_of, folder_of, is_aside, is_audio, is_noise, parse_version_file, safe_name, stem_file, stem_name, version_file, STEMS, VERSIONS,
+    aside_path, file_of, folder_of, is_aside, is_audio, is_noise, looks_like_stem, parse_version_file, safe_name,
+    stem_file, stem_filename, stem_name, version_file, STEMS, VERSIONS,
 };
 use crate::remote;
 
@@ -86,7 +87,7 @@ pub enum Action {
     // The hub renamed it (new label); the local file follows
     MoveLocal { from: String, to: String },
     UploadVersion { path: String, track: TrackRef, label: Option<String>, parent_version_id: Option<String> },
-    UploadStem { path: String, track: TrackRef, name: String },
+    UploadStem { path: String, dir: Option<String>, track: TrackRef, name: String },
     ReplaceStem { path: String, track_id: String, stem_id: String },
     // The version file was renamed locally: its label changes in the hub
     Relabel { from: String, to: String, version_id: String, label: Option<String> },
@@ -389,6 +390,7 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
 
     // Files the hub doesn't have
     let mut folders = None;
+    let mut occupied: HashSet<_> = expected.keys().map(|p| p.to_lowercase()).collect();
     for d in &disk {
         if done_disk.contains(d.path.as_str()) {
             continue;
@@ -417,7 +419,16 @@ pub fn plan(remote: &remote::State, index: &[IndexEntry], disk: &[DiskFile], now
             actions.push(Action::Skip { path: d.path.clone(), reason: SkipReason::Busy });
             continue;
         }
-        actions.push(upload_new(folders.get_or_insert_with(|| Folders::of(remote)), d));
+        let mut action = upload_new(folders.get_or_insert_with(|| Folders::of(remote)), d);
+        if let Action::UploadStem { dir: Some(dir), name, .. } = &mut action {
+            *dir = resolve(dir);
+            let target = join(&[dir, &stem_filename(name, file_of(&d.path))]).to_lowercase();
+            if collides(&target) || local.contains_key(&target) || !occupied.insert(target) {
+                actions.push(Action::Skip { path: d.path.clone(), reason: SkipReason::Collision });
+                continue;
+            }
+        }
+        actions.push(action);
     }
 
     // Index entries whose file is gone on both sides need no action; the caller drops what the plan doesn't mention
@@ -477,11 +488,16 @@ fn upload_new(folders: &Folders, d: &DiskFile) -> Action {
             label: None,
             parent_version_id: None,
         },
+        [project, track, file] if looks_like_stem(track, file) => Action::UploadStem {
+            path: d.path.clone(), dir: Some(join(&[project, track, STEMS])), track: track_ref(track), name: stem_name(file),
+        },
         [_, track, _] => Action::UploadVersion { path: d.path.clone(), track: track_ref(track), label: version_label(), parent_version_id: None },
         [_, track, folder, _] if folder.eq_ignore_ascii_case(VERSIONS) => {
             Action::UploadVersion { path: d.path.clone(), track: track_ref(track), label: version_label(), parent_version_id: None }
         }
-        [_, track, folder, file] if folder.eq_ignore_ascii_case(STEMS) => Action::UploadStem { path: d.path.clone(), track: track_ref(track), name: stem_name(file) },
+        [_, track, folder, file] if folder.eq_ignore_ascii_case(STEMS) => Action::UploadStem {
+            path: d.path.clone(), dir: None, track: track_ref(track), name: stem_name(file),
+        },
         _ => Action::Skip { path: d.path.clone(), reason: SkipReason::Unplaced },
     }
 }

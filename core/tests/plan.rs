@@ -218,7 +218,7 @@ fn a_new_file_in_stems_becomes_a_stem() {
     disk.push(file("Tiefgang/Nachtbus/Stems/Bass.wav", 70, OLD, None));
     assert_eq!(
         plan(&hub(), &index, &disk, NOW),
-        vec![Action::UploadStem { path: "Tiefgang/Nachtbus/Stems/Bass.wav".into(), track: TrackRef::Existing("t1".into()), name: "Bass".into() }]
+        vec![Action::UploadStem { dir: None, path: "Tiefgang/Nachtbus/Stems/Bass.wav".into(), track: TrackRef::Existing("t1".into()), name: "Bass".into() }]
     );
 }
 
@@ -380,7 +380,7 @@ fn deleted_in_the_hub_but_changed_locally_goes_up_again() {
     state.projects[0].tracks[0].stems.clear();
     assert_eq!(
         plan(&state, &index, &disk, NOW),
-        vec![Action::UploadStem { path: DRUMS.into(), track: TrackRef::Existing("t1".into()), name: "Drums".into() }]
+        vec![Action::UploadStem { dir: None, path: DRUMS.into(), track: TrackRef::Existing("t1".into()), name: "Drums".into() }]
     );
 }
 
@@ -434,6 +434,7 @@ fn projects_named_alike_are_reported_and_left_alone() {
         vec![
             Action::Skip { path: "Tiefgang".into(), reason: SkipReason::Collision },
             Action::UploadStem {
+                dir: None,
                 path: "Demos 2026/Skizze/Stems/Bass.wav".into(),
                 track: TrackRef::New { project: ProjectRef::New("Demos 2026".into()), name: "Skizze".into() },
                 name: "Bass".into()
@@ -536,4 +537,26 @@ fn regression_colliding_local_copies_cannot_hide_a_pending_rename() {
         disk.push(file(&format!("Tiefgang/Nachtbus/Stems/{name} (lokal).wav"), 50, NOW, None));
     }
     assert!(matches!(plan(&hub(), &index, &disk, NOW).as_slice(), [Action::Skip { reason: SkipReason::Collision, .. }]));
+}
+
+#[test]
+fn mixes_and_explicit_folders_take_priority_over_stem_hints() {
+    let bounce = file("Band/Piano/piano.wav", 70, OLD, None);
+    assert!(matches!(plan(&State::default(), &[], &[bounce], NOW).as_slice(), [Action::UploadVersion { .. }]));
+    for name in ["Spur der Steine.wav", "Stem the Tide.wav", "Final Mix.wav", "Bass Master.wav", "Drums Bounce.wav", "v2 Bass.wav", "Versionen/Kick#01.wav", "My Song.wav"] {
+        let d = file(&format!("Band/Song/{name}"), 70, OLD, None);
+        assert!(matches!(plan(&State::default(), &[], &[d], NOW).as_slice(), [Action::UploadVersion { .. }]), "{name}");
+    }
+    for name in ["Stems/Mix.wav", "01 Kick.wav", "Gesang.wav", "Gitarre#03.wav", "Audio 1#01.1.wav", "Hi-Hat.wav", "Lead Vocals.wav", "Spur 2.wav"] {
+        let d = file(&format!("Band/Song/{name}"), 70, OLD, None);
+        assert!(matches!(plan(&State::default(), &[], &[d], NOW).as_slice(), [Action::UploadStem { .. }]), "{name}");
+    }
+}
+
+#[test]
+fn regression_a_stem_waiting_for_download_keeps_its_name() {
+    let d = file("Tiefgang/Nachtbus/drums.wav", 70, OLD, None);
+    let actions = plan(&hub(), &[], &[d], NOW);
+    assert!(actions.contains(&Action::Skip { path: "Tiefgang/Nachtbus/drums.wav".into(), reason: SkipReason::Collision }));
+    assert!(!actions.iter().any(|a| matches!(a, Action::UploadStem { .. })));
 }

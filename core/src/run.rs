@@ -397,10 +397,15 @@ impl<H: Hub> Run<'_, H> {
                 let to = format!("{}/{}", Self::version_dir(&path), version_file(&version));
                 self.place_upload(&path, to, Kind::Version, &version.id, sha)
             }
-            Action::UploadStem { path, track, name } => {
+            Action::UploadStem { path, dir, track, name } => {
+                let dir = dir.as_deref().unwrap_or_else(|| folder_of(&path));
+                if self.abs(dir)?.is_symlink() {
+                    self.report.skipped.push((path, SkipReason::Collision));
+                    return Ok(());
+                }
                 let track_id = self.track(&track)?;
                 let (stem, sha) = self.upload(&path, |hub, file, sha, progress| hub.upload_stem(&track_id, file, &name, sha, progress))?;
-                let to = format!("{}/{}", folder_of(&path), stem_file(&stem));
+                let to = format!("{dir}/{}", stem_file(&stem));
                 self.place_upload(&path, to, Kind::Stem, &stem.id, sha)
             }
             Action::ReplaceStem { path, track_id, stem_id } => {

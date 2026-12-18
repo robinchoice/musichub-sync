@@ -116,8 +116,32 @@ pub fn version_file(version: &Version) -> String {
 }
 
 pub fn stem_file(stem: &Stem) -> String {
-    let ext = audio_extension(&stem.original_file_name);
-    format!("{}.{}", safe_name(&stem.name), ext)
+    stem_filename(&stem.name, &stem.original_file_name)
+}
+
+pub(crate) fn stem_filename(name: &str, file: &str) -> String {
+    format!("{}.{}", safe_name(name), audio_extension(file))
+}
+
+// Logic exports regions one at a time. Recognize the first file even before its siblings arrive.
+pub(crate) fn looks_like_stem(track: &str, file: &str) -> bool {
+    let name = base_name(file).to_lowercase();
+    let words = name.split(|c: char| !c.is_alphabetic());
+    if name == track.to_lowercase() || parse_version_file(file).is_some()
+        || words.clone().any(|w| matches!(w, "mix" | "mixdown" | "master" | "bounce" | "final" | "version")) {
+        return false;
+    }
+    if let Some((part, take)) = name.rsplit_once('#') {
+        let mut numbers = take.split('.');
+        let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        if !part.is_empty() && numbers.next().is_some_and(|n| n.len() >= 2 && digits(n)) && numbers.all(digits) {
+            return true;
+        }
+    }
+    matches!(words.collect::<String>().as_str(),
+        "stem" | "spur" | "kick" | "snare" | "hihat" | "drums" | "schlagzeug" | "bass" | "guitar" | "gitarre" |
+        "vocals" | "vocal" | "leadvocals" | "backingvocals" | "gesang" | "piano" | "klavier" | "keys" | "synth" |
+        "toms" | "perc" | "percussion" | "strings" | "pad" | "orgel" | "chor")
 }
 
 // "v3 Final.wav" → (3, "Final"); None for files without a version number in front, also "V2Synth.wav"

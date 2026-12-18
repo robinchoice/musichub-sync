@@ -768,3 +768,48 @@ fn regression_lowercase_folders_keep_relabels_and_new_bounces_in_place() {
     assert_eq!(s.syncer.hub.versions()[0].label.as_deref(), Some("Final"));
     s.settled();
 }
+
+#[test]
+fn regression_logic_regions_arriving_across_rounds_do_not_become_mix_versions() {
+    let mut s = setup(FakeHub::new());
+    for i in [1, 5, 3, 4, 2, 7, 6] {
+        let file = format!("_Untitled_{i}#01.wav");
+        s.write(&format!("Band/Song/{file}"), &[i; 8]);
+        let report = s.round();
+        assert_eq!(report.uploaded, [format!("Band/Song/Stems/{file}")]);
+        assert_eq!(s.read(&report.uploaded[0]), [i; 8]);
+    }
+    s.settled();
+    let state = s.syncer.hub.state.borrow();
+    let song = &state.projects.iter().find(|p| p.name == "Band").unwrap().tracks[0];
+    assert_eq!(song.stems.len(), 7);
+    assert!(song.versions.is_empty());
+}
+
+#[test]
+fn regression_detected_stems_do_not_duplicate_or_overwrite_existing_stems() {
+    let mut s = setup(FakeHub::new());
+    s.round();
+    let song = s.root.join("Tiefgang/Nachtbus");
+    fs::rename(song.join("Stems"), song.join("stems")).unwrap();
+    s.write("Tiefgang/Nachtbus/Drums.wav", b"new drums");
+    s.write("Tiefgang/Nachtbus/02 Bass.wav", b"bass");
+    let report = s.round();
+    assert_eq!(report.uploaded, ["Tiefgang/Nachtbus/stems/02 Bass.wav"]);
+    assert!(report.skipped.contains(&("Tiefgang/Nachtbus/Drums.wav".into(), SkipReason::Collision)));
+    assert_eq!(s.read("Tiefgang/Nachtbus/stems/Drums.wav"), b"drums");
+    assert_eq!(s.read("Tiefgang/Nachtbus/Drums.wav"), b"new drums");
+    s.settled();
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_detected_stems_stay_out_of_linked_folders() {
+    let mut s = setup(FakeHub::new());
+    s.write("Band/Song/Kick.wav", b"kick");
+    std::os::unix::fs::symlink(s._dir.path(), s.root.join("Band/Song/Stems")).unwrap();
+    let report = s.round();
+    assert!(report.uploaded.is_empty());
+    assert!(s.exists("Band/Song/Kick.wav"));
+    assert!(!s._dir.path().join("Kick.wav").exists());
+}
