@@ -146,7 +146,11 @@ impl HttpHub {
     }
 
     fn request(&self, method: &str, path: &str) -> ureq::Request {
-        self.agent
+        self.request_on(&self.agent, method, path)
+    }
+
+    fn request_on(&self, agent: &ureq::Agent, method: &str, path: &str) -> ureq::Request {
+        agent
             .request(method, &format!("{}{path}", self.base))
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("User-Agent", concat!("MusicHubSync/", env!("CARGO_PKG_VERSION")))
@@ -186,11 +190,7 @@ impl HttpHub {
     fn share_large(&self, song: &crate::song::Song, name: &str, size: u64, mut file: File) -> Result<()> {
         const PART: u64 = 32 * 1024 * 1024;
         let agent = Self::transport().redirects(0).https_only(self.base.starts_with("https://")).build();
-        let request = |method: &str, path: &str| {
-            agent.request(method, &format!("{}/files/archives{path}", self.base))
-                .set("Authorization", &format!("Bearer {}", self.token))
-                .set("User-Agent", concat!("MusicHubSync/", env!("CARGO_PKG_VERSION")))
-        };
+        let request = |method: &str, path: &str| self.request_on(&agent, method, &format!("/files/archives{path}"));
         let start = request("POST", "").send_json(json!({
             "projectId": song.project_id, "trackId": song.track_id, "fileName": name, "fileSize": size,
         }));

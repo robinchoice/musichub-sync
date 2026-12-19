@@ -25,6 +25,12 @@ pub struct Track {
     pub stems: Vec<Stem>,
 }
 
+impl Track {
+    pub fn file_ids(&self) -> impl Iterator<Item = &str> {
+        self.versions.iter().map(|v| v.id.as_str()).chain(self.stems.iter().map(|s| s.id.as_str()))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Version {

@@ -277,13 +277,11 @@ pub(crate) fn plan(
                 }
                 remaining.remove(&key)
             });
-        if let Some(d) = local {
-            direct.push((id, d, hash));
-        }
         let Some(d) = local else {
             actions.push(Action::Download { path: canonical.clone(), kind, remote_id: id.clone() });
             continue;
         };
+        direct.push((id, d, hash));
         let path = d.path.clone();
         let base = old.filter(|e| e.path == path);
         actions.push(if d.sha256.is_none() {
@@ -338,11 +336,8 @@ pub(crate) fn plan(
             actions.push(skip(&path, SkipReason::NoUploadRights));
             continue;
         }
-        let mut kind = suggestion(&path);
         let older = suppressed.contains(&path);
-        if older {
-            kind = None;
-        }
+        let mut kind = if older { None } else { suggestion(&path) };
         if let Some(choice) = decision {
             kind = choice.kind;
         } else if !path.contains('/')

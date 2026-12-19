@@ -87,7 +87,7 @@ impl<H: Hub> Syncer<H> {
             .iter()
             .filter(|p| excluded.contains(&p.id))
             .flat_map(|p| &p.tracks)
-            .flat_map(|t| t.versions.iter().map(|v| v.id.as_str()).chain(t.stems.iter().map(|s| s.id.as_str())))
+            .flat_map(|t| t.file_ids())
             .collect();
         for e in entries.iter().filter(|e| excluded_ids.contains(e.remote_id.as_str())) {
             let dir = e.path.split('/').next().unwrap_or_default().to_lowercase();
@@ -269,7 +269,7 @@ impl<'a, H: Hub> Run<'a, H> {
         }
 
         // Forget what is gone on both sides
-        let ids: HashSet<&str> = self.remote.projects.iter().flat_map(|p| &p.tracks).flat_map(|t| t.versions.iter().map(|v| v.id.as_str()).chain(t.stems.iter().map(|s| s.id.as_str()))).collect();
+        let ids: HashSet<&str> = self.remote.projects.iter().flat_map(|p| &p.tracks).flat_map(|t| t.file_ids()).collect();
         self.entries.retain(|e| ids.contains(e.remote_id.as_str()) || checked_path(self.root, &e.path).is_ok_and(|p| p.exists()));
         self.entries.extend(self.kept);
         index::save(self.index_file, &self.hub.origin(), self.account, self.root, self.entries)?;
