@@ -124,8 +124,12 @@ impl<H: Hub> Syncer<H> {
         let state = self.state.as_mut().ok_or_else(|| Error::Network("Kein Stand vom Hub".into()))?;
         let mut all = Report::default();
         let mut next = scan::Hashed::new();
+        let mut complete = true;
         for (i, song) in songs.iter().enumerate() {
-            if stop() { break; }
+            if stop() {
+                complete = false;
+                break;
+            }
             let mut sync = || -> Result<Report> {
                 song.validate(&songs[..i], mirror)?;
                 song.present()?;
@@ -173,11 +177,15 @@ impl<H: Hub> Syncer<H> {
                     all.skipped.extend(r.skipped.into_iter().map(|(p, reason)| (format!("{folder}/{p}"), reason)));
                     all.problems.extend(r.problems.into_iter().map(|p| Problem { path: format!("{folder}/{}", p.path), message: p.message }));
                 }
-                Err(e @ (Error::Unauthorized | Error::Network(_))) => return Err(e),
+                Err(e @ (Error::Unauthorized | Error::Network(_))) => {
+                    self.hashed.extend(next);
+                    return Err(e);
+                }
                 Err(e) => all.problems.push(Problem { path: folder.to_string(), message: e.to_string() }),
             }
         }
-        self.hashed = next;
+        // Songs a cut-short round didn't reach keep their hashes for the next one
+        if complete { self.hashed = next } else { self.hashed.extend(next) }
         Ok(all)
     }
 }
@@ -469,7 +477,14 @@ impl<'a, H: Hub> Run<'a, H> {
                 Ok(())
             }
             Action::Download { path, kind, remote_id } => self.download(&path, kind, &remote_id),
-            Action::Remember { path, kind, remote_id, sha256 } => self.remember(&path, kind, &remote_id, sha256),
+            Action::Remember { path, kind, remote_id, sha256 } => {
+                // Written again since the scan: a later round learns it, else its new bytes would count as synced
+                if sha256 != Some(scan::sha256(&self.abs(&path)?)?) {
+                    self.report.busy += 1;
+                    return Ok(());
+                }
+                self.remember(&path, kind, &remote_id, sha256)
+            }
             Action::MoveLocal { from, to } => {
                 let entry = self.entries.iter().find(|e| e.path == from).cloned();
                 self.rename(&from, &to)?;

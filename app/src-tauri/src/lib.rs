@@ -179,9 +179,15 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
                     .map(|state| state.projects.iter().map(Into::into).collect())
                     .unwrap_or_default();
                 match result {
-                    Ok(report) => {
+                    Ok(mut report) => {
                         notify(&app, &report.uploaded, &report.downloaded);
+                        // Held until the status is set: a review stored meanwhile must not be checked against this round's files
+                        let current = shared.config.lock().unwrap();
+                        if *current != config {
+                            report.reviewed_tracks.clear();
+                        }
                         round_status(&app, generation, |st| st.finish_round(report, projects, now()));
+                        drop(current);
                     }
                     Err(Error::Unauthorized) => {
                         let current = shared.config.lock().unwrap();

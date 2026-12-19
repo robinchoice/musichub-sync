@@ -115,7 +115,7 @@
   {:else}
     <button class="btn" disabled={busy} onclick={choose}>{t('Song verknüpfen', 'Link song')}</button>
   {/if}
-  <p role="status">{busy ? t('In Arbeit …', 'Working …') : message}</p>
+  <p role="status" class:muted={busy}>{busy ? t('In Arbeit …', 'Working …') : message}</p>
 </section>
 
 <style>

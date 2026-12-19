@@ -73,13 +73,13 @@ impl Song {
         {
             return Err(invalid("Songordner fehlt oder ist ungültig / Missing or invalid song folder"));
         }
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        let a = lower(&self.folder);
         let overlaps = |p: &Path| {
-            let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-            let a = lower(&self.folder);
             let b = lower(&p.canonicalize().unwrap_or_else(|_| p.into()));
             a.starts_with(&b) || b.starts_with(&a)
         };
-        if mirror.is_some_and(|p| p.starts_with(&self.folder) || p.canonicalize().is_ok_and(|p| p.starts_with(&self.folder)))
+        if mirror.is_some_and(|p| lower(p).starts_with(&a) || p.canonicalize().is_ok_and(|p| lower(&p).starts_with(&a)))
             || others.iter().any(|s| s.track_id == self.track_id || overlaps(&s.folder))
         {
             return Err(invalid("Track oder Ordner bereits belegt / Track or folder already in use"));
