@@ -283,15 +283,19 @@ impl<'a, H: Hub> Run<'a, H> {
 
     fn remember(&mut self, path: &str, kind: Kind, remote_id: &str, sha256: Option<String>) -> Result<()> {
         let meta = fs::metadata(self.abs(path)?)?;
+        self.put(path, kind, remote_id, &meta, sha256);
+        Ok(())
+    }
+
+    fn put(&mut self, path: &str, kind: Kind, remote_id: &str, meta: &fs::Metadata, sha256: Option<String>) {
         self.change(Change::Put(IndexEntry {
             path: path.into(),
             kind,
             remote_id: remote_id.into(),
             size: meta.len(),
-            modified: scan::modified_secs(&meta),
+            modified: scan::modified_secs(meta),
             sha256,
         }));
-        Ok(())
     }
 
     fn forget(&mut self, path: &str) {
@@ -478,12 +482,16 @@ impl<'a, H: Hub> Run<'a, H> {
             }
             Action::Download { path, kind, remote_id } => self.download(&path, kind, &remote_id),
             Action::Remember { path, kind, remote_id, sha256 } => {
-                // Written again since the scan: a later round learns it, else its new bytes would count as synced
-                if sha256 != Some(scan::sha256(&self.abs(&path)?)?) {
+                // Written again since the scan: a later round learns it, else its new bytes would count as synced.
+                // Size and time from before the hash, so a write during it shows as changed next round.
+                let file = self.abs(&path)?;
+                let meta = fs::metadata(&file)?;
+                if sha256 != Some(scan::sha256(&file)?) {
                     self.report.busy += 1;
                     return Ok(());
                 }
-                self.remember(&path, kind, &remote_id, sha256)
+                self.put(&path, kind, &remote_id, &meta, sha256);
+                Ok(())
             }
             Action::MoveLocal { from, to } => {
                 let entry = self.entries.iter().find(|e| e.path == from).cloned();

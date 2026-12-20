@@ -76,6 +76,11 @@ fn set_status(app: &AppHandle, f: impl FnOnce(&mut Status)) {
         f(&mut status);
         status.clone()
     };
+    publish(app, status);
+}
+
+// Never call with a lock held: the tray waits for the main thread, where the sync commands lock too
+fn publish(app: &AppHandle, status: Status) {
     update_tray(app, &status);
     let _ = app.emit("status", status);
 }
@@ -182,12 +187,16 @@ fn sync_loop(app: AppHandle, kicks: Receiver<()>) {
                     Ok(mut report) => {
                         notify(&app, &report.uploaded, &report.downloaded);
                         // Held until the status is set: a review stored meanwhile must not be checked against this round's files
-                        let current = shared.config.lock().unwrap();
-                        if *current != config {
-                            report.reviewed_tracks.clear();
-                        }
-                        round_status(&app, generation, |st| st.finish_round(report, projects, now()));
-                        drop(current);
+                        let status = {
+                            let current = shared.config.lock().unwrap();
+                            if *current != config {
+                                report.reviewed_tracks.clear();
+                            }
+                            let mut status = shared.status.lock().unwrap();
+                            status.from_round(generation, |st| st.finish_round(report, projects, now()));
+                            status.clone()
+                        };
+                        publish(&app, status);
                     }
                     Err(Error::Unauthorized) => {
                         let current = shared.config.lock().unwrap();

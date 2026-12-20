@@ -288,6 +288,24 @@ fn a_bounce_goes_up_and_takes_the_versions_name() {
     s.settled();
 }
 
+#[test]
+fn regression_a_file_written_again_after_the_scan_is_not_remembered_as_synced() {
+    let mut s = setup(FakeHub::new());
+    s.write(V1, b"mix one");
+    s.write(DRUMS, b"drums");
+    let drums = s.root.join(DRUMS);
+    let rewritten = std::cell::Cell::new(false);
+    // The first ask comes after the scan and before any action
+    let stop = || {
+        if !rewritten.replace(true) {
+            fs::write(&drums, b"drums, louder").unwrap();
+        }
+        false
+    };
+    let report = s.syncer.run(&[], later(), stop, |_| {}).expect("round");
+    assert_eq!(report.busy, 1, "{report:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn regression_a_bounce_that_cannot_take_its_versions_name_goes_up_only_once() {
