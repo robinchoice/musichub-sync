@@ -75,11 +75,12 @@ impl Song {
         }
         let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
         let a = lower(&self.folder);
+        let canon = |p: &Path| lower(&p.canonicalize().unwrap_or_else(|_| p.into()));
         let overlaps = |p: &Path| {
-            let b = lower(&p.canonicalize().unwrap_or_else(|_| p.into()));
+            let b = canon(p);
             a.starts_with(&b) || b.starts_with(&a)
         };
-        if mirror.is_some_and(|p| lower(p).starts_with(&a) || p.canonicalize().is_ok_and(|p| lower(&p).starts_with(&a)))
+        if mirror.is_some_and(|p| lower(p).starts_with(&a) || canon(p).starts_with(&a))
             || others.iter().any(|s| s.track_id == self.track_id || overlaps(&s.folder))
         {
             return Err(invalid("Track oder Ordner bereits belegt / Track or folder already in use"));
