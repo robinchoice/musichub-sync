@@ -110,6 +110,98 @@ impl Song {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub preview_id: String,
+    project: String,
+    track: String,
+    can_upload: bool,
+    matches: Vec<serde_json::Value>,
+    pub downloads: Vec<serde_json::Value>,
+    download_bytes: u64,
+    local_only: Vec<String>,
+    pub pending: Vec<Choice>,
+    stops_mirror: bool,
+    linked: bool,
+}
+
+impl Song {
+    pub fn preview(
+        &self, hub: &impl crate::hub::Hub, state: &State, dir: &Path, user: &str,
+        now: u64, linked: bool, stops_mirror: bool,
+    ) -> crate::hub::Result<Preview> {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let (project, track) = self.track(state)?;
+        let mut track = track.clone();
+        let (_, entries) = self.index(dir, &hub.origin(), user)?;
+        let mut problems = vec![];
+        let mut disk = scan(&self.folder, now, !linked, &mut Default::default(), &mut Default::default(), &mut problems)?;
+        if let Some(problem) = problems.first() {
+            return Err(invalid(&format!("{}: {}", problem.path, problem.message)).into());
+        }
+        disk.sort_by(|a, b| a.path.cmp(&b.path));
+        if let Some(d) = disk.iter().find(|d| d.sha256.is_none()) {
+            return Err(invalid(&format!("Datei noch in Arbeit / File busy: {}", d.path)).into());
+        }
+        crate::run::verify_song(hub, &mut track, &entries, &disk, &|| false, &|_| {})?;
+        let mut pending = vec![];
+        let actions = plan(self, &track, project.can_upload, &entries, &disk, &mut pending);
+        let mut matches = vec![];
+        let mut downloads = vec![];
+        let mut download_bytes = 0;
+        let mut local_only = vec![];
+        let mut remaining: HashSet<_> = disk.iter().map(|d| d.path.as_str()).collect();
+        for action in actions {
+            match action {
+                Action::Remember { path, kind, remote_id, .. } => {
+                    remaining.remove(path.as_str());
+                    matches.push(json!({"path":path, "kind":kind, "remoteId":remote_id}));
+                }
+                Action::Download { ref path, kind, ref remote_id } | Action::KeepAside { ref path, kind, ref remote_id, .. } => {
+                    let bytes = match kind {
+                        Kind::Stem => track.stems.iter().find(|s| s.id == *remote_id).map(|s| s.file_size),
+                        Kind::Version => track.versions.iter().find(|v| v.id == *remote_id).map(|v| v.file_size),
+                    }.unwrap();
+                    download_bytes += bytes;
+                    let replaces = remaining.remove(path.as_str());
+                    let mut file = json!({"path":path, "kind":kind, "remoteId":remote_id, "bytes":bytes});
+                    if let Action::KeepAside { to, .. } = action {
+                        file["keepLocalAs"] = json!(to);
+                    } else if replaces {
+                        file["replaceLocal"] = json!(true);
+                    }
+                    downloads.push(file);
+                }
+                Action::Skip { path, reason: SkipReason::LocalOnly | SkipReason::NoUploadRights } => {
+                    remaining.remove(path.as_str());
+                    local_only.push(path);
+                }
+                Action::Skip { path, .. } => return Err(invalid(&format!("Konflikt / Conflict: {path}")).into()),
+                _ => return Err(invalid("Unsicherer Abgleich / Unsafe sync").into()),
+            }
+        }
+        for c in &pending { remaining.remove(c.path.as_str()); }
+        for d in disk.iter().filter(|d| remaining.contains(d.path.as_str())) {
+            if let Some(e) = entries.iter().find(|e| e.path == d.path && e.sha256 == d.sha256 && track.file_ids().any(|id| id == e.remote_id)) {
+                matches.push(json!({"path":d.path, "kind":e.kind, "remoteId":e.remote_id}));
+            } else {
+                local_only.push(d.path.clone());
+            }
+        }
+        let mut preview = Preview {
+            preview_id: String::new(), project: project.name.clone(), track: track.name.clone(), can_upload: project.can_upload,
+            matches, downloads, download_bytes, local_only, pending, stops_mirror, linked,
+        };
+        let local: Vec<_> = disk.iter().map(|d| (&d.path, &d.sha256)).collect();
+        let basis = (hub.origin(), user, self, track, entries, local, &preview);
+        preview.preview_id = format!("{:x}", Sha256::digest(serde_json::to_vec(&basis).map_err(io::Error::from)?));
+        Ok(preview)
+    }
+}
+
 fn check_dir(dir: &Path) -> io::Result<()> {
     if !dir.symlink_metadata()?.is_dir() {
         return Err(invalid("Kein regulärer Ordner / Not a regular directory"));
@@ -135,13 +227,17 @@ pub(crate) fn checked(root: &Path, path: &str) -> io::Result<PathBuf> {
 pub(crate) fn scan(
     root: &Path,
     now: u64,
+    allow_missing: bool,
     cache: &mut scan::Hashed,
     next: &mut scan::Hashed,
     problems: &mut Vec<crate::run::Problem>,
 ) -> io::Result<Vec<DiskFile>> {
     let mut files = vec![];
     for dir in ["", STEMS, VERSIONS] {
-        check_dir(&root.join(dir))?;
+        match check_dir(&root.join(dir)) {
+            Err(e) if allow_missing && !dir.is_empty() && e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        }
         for entry in fs::read_dir(root.join(dir))? {
             let entry = entry?;
             let Ok(name) = entry.file_name().into_string() else {

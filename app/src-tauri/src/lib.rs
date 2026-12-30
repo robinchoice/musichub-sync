@@ -560,15 +560,14 @@ fn quit(app: AppHandle) {
 fn serve_cli(app: AppHandle) -> std::io::Result<()> {
     let listener = cli::listen(&cli::directory()?)?;
     let file = app.path().app_config_dir().map_err(|e| std::io::Error::other(e.to_string()))?.join("config.json");
+    let dir = app.path().app_data_dir().map_err(|e| std::io::Error::other(e.to_string()))?;
     let shared = app.state::<Shared>();
-    for connection in listener.incoming() {
-        let _ = cli::serve(connection?, |command| {
-            let mut config = shared.config.lock().unwrap();
-            let status = shared.status.lock().unwrap();
-            config.control(command, &status, &file, &shared.kick)
-        });
-    }
-    Ok(())
+    cli::serve_connections(listener.incoming(), |command| {
+        state::control(command, &shared.config, &shared.status, &file, &dir, &shared.kick, |config| {
+            let token = token(config).ok_or("Nicht angemeldet / Not signed in")?;
+            Ok(HttpHub::new(&config.server(), &token))
+        }, now)
+    })
 }
 
 fn toggle_popover(app: &AppHandle) {

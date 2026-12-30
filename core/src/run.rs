@@ -137,26 +137,10 @@ impl<H: Hub> Syncer<H> {
                 let (file, entries) = song.index(self.index_file.parent().unwrap(), &self.hub.origin(), &self.account)?;
                 let (project, track) = song.track(state)?;
                 let writable = project.can_upload;
-                let disk = song::scan(root, now, &mut self.hashed, &mut next, &mut all.problems)?;
+                let disk = song::scan(root, now, false, &mut self.hashed, &mut next, &mut all.problems)?;
                 let id = track.id.clone();
                 let track = state.projects.iter_mut().flat_map(|p| &mut p.tracks).find(|t| t.id == id).unwrap();
-                let verify = |kind, id: &str, size: u64, hash: &mut Option<String>| -> Result<()> {
-                    if hash.is_none() && !stop() && disk.iter().any(|d| d.size == size || entries.iter().any(|e| e.remote_id == id && e.path == d.path)) {
-                        if kind == Kind::Version {
-                            if let Some(e) = entries.iter().find(|e| e.remote_id == id && e.size == size && e.sha256.is_some()) {
-                                *hash = e.sha256.clone();
-                                return Ok(());
-                            }
-                        }
-                        let tmp = tempfile::tempdir()?;
-                        let path = tmp.path().join("audio");
-                        self.hub.download(kind, id, &path, &|done| progress(&Progress { path: id.into(), upload: false, done, total: size, file: 1, files: 1 }))?;
-                        *hash = Some(scan::sha256(&path)?);
-                    }
-                    Ok(())
-                };
-                for v in &mut track.versions { verify(Kind::Version, &v.id, v.file_size, &mut v.sha256)?; }
-                for s in &mut track.stems { verify(Kind::Stem, &s.id, s.file_size, &mut s.sha256)?; }
+                verify_song(&self.hub, track, &entries, &disk, &stop, &progress)?;
                 let actions = song::plan(song, track, writable, &entries, &disk, &mut all.pending);
                 let mut run = Run::new(&self.hub, root, state, entries, &file, &self.account, &progress);
                 run.song = Some(&disk);
@@ -188,6 +172,34 @@ impl<H: Hub> Syncer<H> {
         if complete { self.hashed = next } else { self.hashed.extend(next) }
         Ok(all)
     }
+}
+
+pub(crate) fn verify_song(
+    hub: &impl Hub,
+    track: &mut remote::Track,
+    entries: &[IndexEntry],
+    disk: &[crate::plan::DiskFile],
+    stop: &impl Fn() -> bool,
+    progress: &impl Fn(&Progress),
+) -> Result<()> {
+    let verify = |kind, id: &str, size: u64, hash: &mut Option<String>| -> Result<()> {
+        if hash.is_none() && !stop() && disk.iter().any(|d| d.size == size || entries.iter().any(|e| e.remote_id == id && e.path == d.path)) {
+            if kind == Kind::Version {
+                if let Some(e) = entries.iter().find(|e| e.remote_id == id && e.size == size && e.sha256.is_some()) {
+                    *hash = e.sha256.clone();
+                    return Ok(());
+                }
+            }
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("audio");
+            hub.download(kind, id, &path, &|done| progress(&Progress { path: id.into(), upload: false, done, total: size, file: 1, files: 1 }))?;
+            *hash = Some(scan::sha256(&path)?);
+        }
+        Ok(())
+    };
+    for v in &mut track.versions { verify(Kind::Version, &v.id, v.file_size, &mut v.sha256)?; }
+    for s in &mut track.stems { verify(Kind::Stem, &s.id, s.file_size, &mut s.sha256)?; }
+    Ok(())
 }
 
 fn is_transfer(action: &Action) -> bool {

@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc::Sender, Mutex};
 
-use musichub_sync_core::cli::{Command, Reply};
+use musichub_sync_core::cli::{Command, Reply, SongAction, SongCommand};
+use musichub_sync_core::hub::Hub;
 use musichub_sync_core::layout::{file_of, folder_of, STEMS, VERSIONS};
 use musichub_sync_core::login::Session;
 use musichub_sync_core::plan::SkipReason;
@@ -8,6 +10,7 @@ use musichub_sync_core::remote;
 use musichub_sync_core::song::Song;
 use musichub_sync_core::run::{Problem, Progress, Report};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +25,86 @@ pub struct Config {
     pub paused: bool,
     // Set once the user went through the setup
     pub ready: bool,
+}
+
+pub fn control<H: Hub>(
+    command: Command, config: &Mutex<Config>, status: &Mutex<Status>, file: &Path,
+    dir: &Path, kick: &Sender<()>, hub: impl FnOnce(&Config) -> Result<H, String>, now: impl Fn() -> u64,
+) -> Reply {
+    let Command::Songs(command) = command else {
+        return config.lock().unwrap().control(command, &status.lock().unwrap(), file, kick);
+    };
+    let original = config.lock().unwrap().clone();
+    let user = original.account.as_deref().ok_or("Nicht angemeldet / Not signed in")?;
+    let hub = hub(&original)?;
+    let state = hub.state().map_err(|e| e.to_string())?.ok_or("Hub-Stand fehlt / Missing hub state")?;
+    let links = original.songs.as_deref().unwrap_or_default();
+    let SongCommand::Folder { project_id, track_id, folder, action } = command else {
+        let config = config.lock().unwrap();
+        if *config != original {
+            return Err("Einstellungen geändert / Settings changed".into());
+        }
+        let status = status.lock().unwrap();
+        let projects = state.projects.iter().map(|p| json!({
+            "id":p.id, "name":p.name, "canUpload":p.can_upload,
+            "tracks":p.tracks.iter().map(|t| json!({"id":t.id, "name":t.name})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>();
+        let songs = links.iter().map(|s| json!({
+            "projectId":s.project_id, "trackId":s.track_id, "folder":s.folder, "approved":s.since.is_some(),
+            "reviewed":status.reviewed_tracks.contains(&s.track_id),
+            "pending":status.pending.iter().filter(|c| c.track_id == s.track_id).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>();
+        return Ok(json!({"projects":projects, "songs":songs, "songMode":original.songs.is_some(),
+            "paused":original.paused, "state":status.state, "lastSync":status.last_sync}));
+    };
+    if !folder.is_absolute() || project_id.is_empty() || track_id.is_empty() {
+        return Err("Ungültige Zuordnung / Invalid mapping".into());
+    }
+    let folder = folder.canonicalize().map_err(|e| e.to_string())?;
+    let existing = links.iter().find(|s| s.project_id == project_id && s.track_id == track_id && s.folder == folder);
+    let linked = existing.is_some();
+    let mut next = original.clone();
+    let song = if let Some(song) = existing {
+        song.validate(&[], original.folder.as_deref()).map_err(|e| e.to_string())?;
+        song.clone()
+    } else {
+        let song = Song { project_id, track_id, folder, ..Default::default() };
+        next.bind(song.clone()).map_err(|e| e.to_string())?;
+        song
+    };
+    let preview = song.preview(&hub, &state, dir, user, now(), linked, original.songs.is_none() && original.ready)
+        .map_err(|e| e.to_string())?;
+    let mut config = config.lock().unwrap();
+    let mut status = status.lock().unwrap();
+    if *config != original || status.installing() {
+        return Err("Einstellungen geändert / Settings changed".into());
+    }
+    let approved = match action {
+        SongAction::Preview => return Ok(json!({
+            "projectId":song.project_id, "trackId":song.track_id, "folder":song.folder,
+            "preview":preview, "paused":original.paused,
+        })),
+        SongAction::Link(id) if !linked && id == preview.preview_id => {
+            song.validate(links, original.folder.as_deref()).map_err(|e| e.to_string())?;
+            song.prepare(dir, &hub.origin(), user).map_err(|e| e.to_string())?;
+            false
+        }
+        SongAction::ApproveLocal(id) if linked && id == preview.preview_id && !original.paused
+            && preview.downloads.is_empty() =>
+        {
+            let mut choices = preview.pending;
+            for c in &mut choices { c.kind = None; }
+            next.review(&song, choices, &status, now())?;
+            true
+        }
+        _ => return Err("Vorschau erneuern oder Abgleich abwarten / Refresh preview or wait for sync".into()),
+    };
+    next.save(file).map_err(|e| e.to_string())?;
+    *config = next;
+    status.reviewed_tracks.retain(|id| id != &song.track_id);
+    let _ = kick.send(());
+    Ok(json!({"projectId":song.project_id, "trackId":song.track_id, "folder":song.folder,
+        "linked":true, "approved":approved, "paused":config.paused}))
 }
 
 impl Config {
@@ -46,6 +129,7 @@ impl Config {
                 "projects": status.projects.iter().map(|p| &p.id).collect::<Vec<_>>(),
                 "excluded": self.excluded,
             })),
+            Command::Songs(_) => unreachable!(),
             _ if !ready => return Err("App nicht bereit / App not ready".into()),
             Command::Sync if self.paused => return Err("Abgleich pausiert / Sync paused".into()),
             Command::Sync => {

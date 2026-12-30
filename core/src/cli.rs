@@ -19,6 +19,20 @@ pub enum Command {
     Pause,
     Resume,
     Project { id: String, sync: bool },
+    Songs(SongCommand),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum SongCommand {
+    List,
+    Folder { project_id: String, track_id: String, folder: PathBuf, action: SongAction },
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum SongAction {
+    Preview,
+    Link(String),
+    ApproveLocal(String),
 }
 
 pub type Reply = Result<Value, String>;
@@ -80,12 +94,29 @@ pub fn serve(mut stream: UnixStream, handle: impl FnOnce(Command) -> Reply) -> i
     stream.write_all(&serde_json::to_vec(&reply)?)
 }
 
+pub fn serve_connections(
+    connections: impl Iterator<Item = io::Result<UnixStream>>,
+    handle: impl Fn(Command) -> Reply + Sync,
+) -> io::Result<()> {
+    std::thread::scope(|scope| {
+        for connection in connections {
+            let stream = connection?;
+            scope.spawn(|| { let _ = serve(stream, &handle); });
+        }
+        Ok(())
+    })
+}
+
 pub fn request(command: Command) -> io::Result<Reply> {
     let mut stream = UnixStream::connect(socket(&directory()?)?)?;
     timeouts(&stream)?;
+    if matches!(command, Command::Songs(_)) {
+        // Hashing a whole song and checking missing hub hashes can take minutes.
+        stream.set_read_timeout(Some(Duration::from_secs(900)))?;
+    }
     stream.write_all(&serde_json::to_vec(&command)?)?;
     stream.shutdown(Shutdown::Write)?;
     let mut reply = Vec::new();
-    stream.take(1024 * 1024).read_to_end(&mut reply)?;
+    stream.take(16 * 1024 * 1024).read_to_end(&mut reply)?;
     Ok(serde_json::from_slice(&reply)?)
 }
