@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod hub;
 pub mod index;
 pub mod layout;

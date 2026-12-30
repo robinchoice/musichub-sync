@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use musichub_sync_core::hub::{Error, HttpHub, Hub};
 use musichub_sync_core::layout::file_of;
 use musichub_sync_core::login;
-use musichub_sync_core::{song::Song, snapshot};
+use musichub_sync_core::{cli, song::Song, snapshot};
 use musichub_sync_core::run::Syncer;
 
 mod state;
@@ -475,12 +475,7 @@ fn share_song(app: AppHandle, shared: State<Shared>, song: Song) -> Result<Strin
 // One project in or out; changed under the lock, so quick clicks never undo each other
 #[tauri::command]
 fn sync_project(app: AppHandle, shared: State<Shared>, id: String, sync: bool) {
-    update_config(&app, &shared, |config| {
-        config.excluded.retain(|e| *e != id);
-        if !sync {
-            config.excluded.push(id);
-        }
-    });
+    update_config(&app, &shared, |config| config.set_project(id, sync));
 }
 
 // The hub of the current session, for commands outside the sync round
@@ -560,6 +555,20 @@ fn install_update(app: AppHandle, shared: State<Shared>) {
 #[tauri::command]
 fn quit(app: AppHandle) {
     app.exit(0);
+}
+
+fn serve_cli(app: AppHandle) -> std::io::Result<()> {
+    let listener = cli::listen(&cli::directory()?)?;
+    let file = app.path().app_config_dir().map_err(|e| std::io::Error::other(e.to_string()))?.join("config.json");
+    let shared = app.state::<Shared>();
+    for connection in listener.incoming() {
+        let _ = cli::serve(connection?, |command| {
+            let mut config = shared.config.lock().unwrap();
+            let status = shared.status.lock().unwrap();
+            config.control(command, &status, &file, &shared.kick)
+        });
+    }
+    Ok(())
 }
 
 fn toggle_popover(app: &AppHandle) {
@@ -661,6 +670,12 @@ pub fn run() {
             }
 
             let updates = handle.clone();
+            let control = handle.clone();
+            thread::spawn(move || {
+                if let Err(e) = serve_cli(control) {
+                    eprintln!("CLI unavailable: {e}");
+                }
+            });
             thread::spawn(move || sync_loop(handle, kick_rx));
             thread::spawn(move || update_loop(updates));
             Ok(())

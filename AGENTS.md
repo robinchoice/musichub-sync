@@ -7,6 +7,10 @@
 
 ## Checks
 
+**Use the CLI for agent tests and settings.** Run `cargo run -q -p musichub-sync-core --bin musichub-sync-cli -- status` for JSON from the running app. Use `--help` in place of `status` for commands. Never launch or relaunch the tray app for these tasks. A second launch takes focus. If the running app is unavailable or too old, report that and keep testing in isolation. Leave the live config and index files alone.
+
+- Run `cargo test -p musichub-sync-core --test cli` for isolated CLI tests. Use `pause`, `resume`, `include <id>`, `exclude <id>` or `sync` against the running app only for requested changes. Project selection applies to mirror mode. Settings persist and wake the sync loop. A queued sync is asynchronous. Check `status` for the outcome.
+
 ```sh
 scripts/check-comments.sh && cargo test -p musichub-sync-core && (cd app && bun test && bun run build)
 ```

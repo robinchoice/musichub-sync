@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use musichub_sync_core::cli::{Command, Reply};
 use musichub_sync_core::layout::{file_of, folder_of, STEMS, VERSIONS};
 use musichub_sync_core::login::Session;
 use musichub_sync_core::plan::SkipReason;
@@ -24,6 +25,55 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn set_project(&mut self, id: String, sync: bool) {
+        self.excluded.retain(|e| *e != id);
+        if !sync {
+            self.excluded.push(id);
+        }
+    }
+
+    pub fn control(&mut self, command: Command, status: &Status, file: &Path, kick: &std::sync::mpsc::Sender<()>) -> Reply {
+        let ready = !status.installing() && !matches!(status.state.as_str(), "" | "login" | "setup");
+        let mut next;
+        match command {
+            Command::Status => return Ok(serde_json::json!({
+                "state": status.state,
+                "paused": self.paused,
+                "lastSync": status.last_sync,
+                "problems": status.problems.len(),
+                "busy": status.busy,
+                "songMode": self.songs.is_some(),
+                "projects": status.projects.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                "excluded": self.excluded,
+            })),
+            _ if !ready => return Err("App nicht bereit / App not ready".into()),
+            Command::Sync if self.paused => return Err("Abgleich pausiert / Sync paused".into()),
+            Command::Sync => {
+                kick.send(()).map_err(|_| "Abgleich nicht verfügbar / Sync unavailable")?;
+                return Ok(serde_json::json!({"queued": true}));
+            }
+            Command::Pause | Command::Resume => {
+                next = self.clone();
+                next.paused = matches!(command, Command::Pause);
+            }
+            Command::Project { id, sync } => {
+                if self.songs.is_some() {
+                    return Err("Song-Modus aktiv / Song mode active".into());
+                }
+                let known = self.excluded.contains(&id) || status.projects.iter().any(|p| p.id == id);
+                if id.is_empty() || (!known && (sync || status.last_sync.is_some())) {
+                    return Err("Projekt unbekannt / Unknown project".into());
+                }
+                next = self.clone();
+                next.set_project(id, sync);
+            }
+        }
+        next.save(file).map_err(|e| e.to_string())?;
+        *self = next;
+        let _ = kick.send(());
+        Ok(serde_json::json!({"paused": self.paused, "excluded": self.excluded}))
+    }
+
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
